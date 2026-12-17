@@ -15,6 +15,7 @@
 
 #include "re2/support.h"
 #include "re2/pod_array.h"
+#include "re2/re2.h"
 #include "re2/walker-inl.h"
 #include "util/utf.h"
 
@@ -135,6 +136,14 @@ void Regexp::Decref() {
     Destroy();
 }
 
+Regexp* internal::RegexpRef::AddRef(Regexp* re) noexcept {
+  return re ? re->Incref() : nullptr;
+}
+
+void internal::RegexpRef::Drop::operator()(Regexp* re) const noexcept {
+  re->Decref();
+}
+
 // Deletes this object; ref count has count reached 0.
 void Regexp::Destroy() {
   if (QuickDestroy())
@@ -195,10 +204,11 @@ Regexp* Regexp::HaveMatch(int match_id, ParseFlags flags) {
   return re;
 }
 
-Regexp* Regexp::StarPlusOrQuest(RegexpOp op, Regexp* sub, ParseFlags flags) {
+Regexp* Regexp::StarPlusOrQuest(RegexpOp op, Regexp* arg, ParseFlags flags) {
+  auto sub = internal::RegexpRef::Adopt(arg);
   // Squash **, ++ and ??.
   if (op == sub->op() && flags == sub->parse_flags())
-    return sub;
+    return sub.release();
 
   // Squash *+, *?, +*, +?, ?* and ?+. They all squash to *, so because
   // op is Star/Plus/Quest, we just have to check that sub->op() is too.
@@ -208,19 +218,18 @@ Regexp* Regexp::StarPlusOrQuest(RegexpOp op, Regexp* sub, ParseFlags flags) {
       flags == sub->parse_flags()) {
     // If sub is Star, no need to rewrite it.
     if (sub->op() == kRegexpStar)
-      return sub;
+      return sub.release();
 
     // Rewrite sub to Star.
     Regexp* re = new Regexp(kRegexpStar, flags);
     re->AllocSub(1);
-    re->sub()[0] = sub->sub()[0]->Incref();
-    sub->Decref();  // We didn't consume the reference after all.
+    re->sub()[0] = internal::RegexpRef::Retain(sub->sub()[0]).release();
     return re;
   }
 
   Regexp* re = new Regexp(op, flags);
   re->AllocSub(1);
-  re->sub()[0] = sub;
+  re->sub()[0] = sub.release();
   return re;
 }
 
@@ -703,7 +712,7 @@ bool Regexp::RequiredPrefix(re2::String* prefix, bool* foldcase,
   i++;
   if (i < nsub_) {
     for (int j = i; j < nsub_; j++)
-      sub()[j]->Incref();
+      (void)internal::RegexpRef::Retain(sub()[j]).release();
     *suffix = Concat(sub() + i, nsub_ - i, parse_flags());
   } else {
     *suffix = new Regexp(kRegexpEmptyMatch, parse_flags());

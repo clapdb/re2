@@ -226,11 +226,44 @@ namespace re2 {
 class Prog;
 class Regexp;
 namespace internal {
-// One reference, even when the entire expression and its suffix coincide.
-struct DropRegexp {
-  void operator()(Regexp* re) const noexcept;
+// Owns one intrusive Regexp reference. Retain acquires a reference from a
+// live object, and Adopt takes a reference already owned by the caller.
+// Moving transfers ownership without changing the count. Retain and destruction
+// follow the same synchronization requirements as Regexp::Incref and Decref.
+class RegexpRef {
+ public:
+  RegexpRef() noexcept = default;
+  RegexpRef(RegexpRef&&) noexcept = default;
+  RegexpRef& operator=(RegexpRef&&) noexcept = default;
+  RegexpRef(const RegexpRef&) = delete;
+  RegexpRef& operator=(const RegexpRef&) = delete;
+
+  [[nodiscard]] static RegexpRef Adopt(Regexp* re) noexcept {
+    return RegexpRef(re);
+  }
+  [[nodiscard]] static RegexpRef Retain(Regexp* re) noexcept {
+    return RegexpRef(AddRef(re));
+  }
+
+  explicit operator bool() const noexcept { return static_cast<bool>(ref_); }
+  Regexp* get() const & noexcept { return ref_.get(); }
+  Regexp* get() const && = delete;
+  Regexp* operator->() const & noexcept { return ref_.get(); }
+  Regexp* operator->() const && = delete;
+  [[nodiscard]] Regexp* release() noexcept { return ref_.release(); }
+  void reset() noexcept { ref_.reset(); }
+
+ private:
+  struct Drop {
+    void operator()(Regexp* re) const noexcept;
+  };
+
+  explicit RegexpRef(Regexp* re) noexcept : ref_(re) {}
+  static Regexp* AddRef(Regexp* re) noexcept;
+  UniquePtr<Regexp, Drop> ref_;
 };
-using RegexpRef = UniquePtr<Regexp, DropRegexp>;
+
+static_assert(sizeof(RegexpRef) == sizeof(Regexp*));
 }  // namespace internal
 }  // namespace re2
 

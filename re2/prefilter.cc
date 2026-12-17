@@ -525,7 +525,7 @@ Prefilter::InfoOwner Prefilter::Info::Walker::PostVisit(
 
 Prefilter::Owner Prefilter::FromRegexp(Regexp* re) {
   if (!re) return {};
-  internal::RegexpRef simple(re->Simplify());
+  auto simple = internal::RegexpRef::Adopt(re->Simplify());
   if (!simple) return {};
   auto info = BuildInfo(simple.get());
   if (!info) return {};

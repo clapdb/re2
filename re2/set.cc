@@ -63,7 +63,7 @@ int RE2::Set::Add(re2::StringView pattern, re2::String* error) {
   Regexp::ParseFlags pf = static_cast<Regexp::ParseFlags>(
     options_.ParseFlags());
   RegexpStatus status;
-  internal::RegexpRef re(Regexp::Parse(pattern, pf, &status));
+  auto re = internal::RegexpRef::Adopt(Regexp::Parse(pattern, pf, &status));
   if (!re) {
     if (error != NULL)
       *error = status.Text();
@@ -79,14 +79,14 @@ int RE2::Set::Add(re2::StringView pattern, re2::String* error) {
     int nsub = re->nsub();
     PODArray<re2::Regexp*> sub(nsub + 1);
     for (int i = 0; i < nsub; i++)
-      sub[i] = re->sub()[i]->Incref();
+      sub[i] = internal::RegexpRef::Retain(re->sub()[i]).release();
     sub[nsub] = m;
-    re.reset(re2::Regexp::Concat(sub.data(), nsub + 1, pf));
+    re = internal::RegexpRef::Adopt(re2::Regexp::Concat(sub.data(), nsub + 1, pf));
   } else {
     re2::Regexp* sub[2];
     sub[0] = re.release();
     sub[1] = m;
-    re.reset(re2::Regexp::Concat(sub, 2, pf));
+    re = internal::RegexpRef::Adopt(re2::Regexp::Concat(sub, 2, pf));
   }
   elem_.emplace_back(re2::String(pattern), std::move(re));
   return n;
@@ -115,7 +115,7 @@ bool RE2::Set::Compile() {
 
   Regexp::ParseFlags pf = static_cast<Regexp::ParseFlags>(
     options_.ParseFlags());
-  internal::RegexpRef re(re2::Regexp::Alternate(sub.data(), size_, pf));
+  auto re = internal::RegexpRef::Adopt(re2::Regexp::Alternate(sub.data(), size_, pf));
 
   prog_.reset(Prog::CompileSet(re.get(), anchor_, options_.max_mem()));
   return static_cast<bool>(prog_);

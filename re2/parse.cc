@@ -204,7 +204,7 @@ Regexp::ParseState::~ParseState() {
 }
 
 internal::RegexpRef Regexp::ParseState::PopStack() {
-  internal::RegexpRef re(stacktop_);
+  auto re = internal::RegexpRef::Adopt(stacktop_);
   stacktop_ = std::exchange(re->down_, nullptr);
   return re;
 }
@@ -241,12 +241,12 @@ bool Regexp::ParseState::PushRegexp(internal::RegexpRef re) {
     re->ccb_->RemoveAbove(rune_max_);
     if (re->ccb_->size() == 1) {
       Rune r = re->ccb_->begin()->lo;
-      re.reset(new Regexp(kRegexpLiteral, flags_));
+      re = internal::RegexpRef::Adopt(new Regexp(kRegexpLiteral, flags_));
       re->rune_ = r;
     } else if (re->ccb_->size() == 2) {
       Rune r = re->ccb_->begin()->lo;
       if ('A' <= r && r <= 'Z' && re->ccb_->Contains(r + 'a' - 'A')) {
-        re.reset(new Regexp(kRegexpLiteral, flags_ | FoldCase));
+        re = internal::RegexpRef::Adopt(new Regexp(kRegexpLiteral, flags_ | FoldCase));
         re->rune_ = r + 'a' - 'A';
       }
     }
@@ -405,13 +405,13 @@ bool Regexp::ParseState::PushLiteral(Rune r) {
   if (flags_ & FoldCase) {
     if (flags_ & Latin1 && (('A' <= r && r <= 'Z') ||
                             ('a' <= r && r <= 'z'))) {
-      internal::RegexpRef re(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
+      auto re = internal::RegexpRef::Adopt(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
       re->ccb_ = new CharClassBuilder;
       AddFoldedRangeLatin1(re->ccb_, r, r);
       return PushRegexp(std::move(re));
     }
     if (!(flags_ & Latin1) && CycleFoldRune(r) != r) {
-      internal::RegexpRef re(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
+      auto re = internal::RegexpRef::Adopt(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
       re->ccb_ = new CharClassBuilder;
       Rune r1 = r;
       do {
@@ -426,13 +426,13 @@ bool Regexp::ParseState::PushLiteral(Rune r) {
 
   // Exclude newline if applicable.
   if ((flags_ & NeverNL) && r == '\n')
-    return PushRegexp(internal::RegexpRef(new Regexp(kRegexpNoMatch, flags_)));
+    return PushRegexp(internal::RegexpRef::Adopt(new Regexp(kRegexpNoMatch, flags_)));
 
   // No fancy stuff worked.  Ordinary literal.
   if (MaybeConcatString(r, flags_))
     return true;
 
-  internal::RegexpRef re(new Regexp(kRegexpLiteral, flags_));
+  auto re = internal::RegexpRef::Adopt(new Regexp(kRegexpLiteral, flags_));
   re->rune_ = r;
   return PushRegexp(std::move(re));
 }
@@ -471,7 +471,7 @@ bool Regexp::ParseState::PushDot() {
   if ((flags_ & DotNL) && !(flags_ & NeverNL))
     return PushSimpleOp(kRegexpAnyChar);
   // Rewrite . into [^\n]
-  internal::RegexpRef re(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
+  auto re = internal::RegexpRef::Adopt(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
   re->ccb_ = new CharClassBuilder;
   re->ccb_->AddRange(0, '\n' - 1);
   re->ccb_->AddRange('\n' + 1, rune_max_);
@@ -480,7 +480,7 @@ bool Regexp::ParseState::PushDot() {
 
 // Pushes a regexp with the given op (and no args) onto the stack.
 bool Regexp::ParseState::PushSimpleOp(RegexpOp op) {
-  internal::RegexpRef re(new Regexp(op, flags_));
+  auto re = internal::RegexpRef::Adopt(new Regexp(op, flags_));
   return PushRegexp(std::move(re));
 }
 
@@ -514,7 +514,7 @@ bool Regexp::ParseState::PushRepeatOp(RegexpOp op, re2::StringView s,
     return true;
   }
 
-  internal::RegexpRef re(new Regexp(op, fl));
+  auto re = internal::RegexpRef::Adopt(new Regexp(op, fl));
   re->AllocSub(1);
   re->sub()[0] = FinishRegexp(PopStack()).release();
   re->simple_ = re->ComputeSimple();
@@ -596,7 +596,7 @@ bool Regexp::ParseState::PushRepetition(int min, int max, re2::StringView s,
   Regexp::ParseFlags fl = flags_;
   if (nongreedy)
     fl = fl ^ NonGreedy;
-  internal::RegexpRef re(new Regexp(kRegexpRepeat, fl));
+  auto re = internal::RegexpRef::Adopt(new Regexp(kRegexpRepeat, fl));
   re->min_ = min;
   re->max_ = max;
   re->AllocSub(1);
@@ -622,7 +622,7 @@ bool Regexp::ParseState::IsMarker(RegexpOp op) {
 // Processes a left parenthesis in the input.
 // Pushes a marker onto the stack.
 bool Regexp::ParseState::DoLeftParen(re2::StringView name) {
-  internal::RegexpRef re(new Regexp(kLeftParen, flags_));
+  auto re = internal::RegexpRef::Adopt(new Regexp(kLeftParen, flags_));
   re->cap_ = ++ncap_;
   if (name.data() != NULL)
     re->name_ = new re2::String(name);
@@ -631,7 +631,7 @@ bool Regexp::ParseState::DoLeftParen(re2::StringView name) {
 
 // Pushes a non-capturing marker onto the stack.
 bool Regexp::ParseState::DoLeftParenNoCapture() {
-  internal::RegexpRef re(new Regexp(kLeftParen, flags_));
+  auto re = internal::RegexpRef::Adopt(new Regexp(kLeftParen, flags_));
   re->cap_ = -1;
   return PushRegexp(std::move(re));
 }
@@ -748,30 +748,25 @@ Regexp* Regexp::LeadingRegexp(Regexp* re) {
 // Consumes the reference to re and may edit it in place.
 // If caller wants to hold on to LeadingRegexp(re),
 // must have already Incref'ed it.
-Regexp* Regexp::RemoveLeadingRegexp(Regexp* re) {
+internal::RegexpRef Regexp::RemoveLeadingRegexp(internal::RegexpRef re) {
   if (re->op() == kRegexpEmptyMatch)
     return re;
   if (re->op() == kRegexpConcat && re->nsub() >= 2) {
     Regexp** sub = re->sub();
     if (sub[0]->op() == kRegexpEmptyMatch)
       return re;
-    sub[0]->Decref();
-    sub[0] = NULL;
+    internal::RegexpRef::Adopt(std::exchange(sub[0], nullptr)).reset();
     if (re->nsub() == 2) {
       // Collapse concatenation to single regexp.
-      Regexp* nre = sub[1];
-      sub[1] = NULL;
-      re->Decref();
-      return nre;
+      return internal::RegexpRef::Adopt(std::exchange(sub[1], nullptr));
     }
     // 3 or more -> 2 or more.
     re->nsub_--;
     memmove(sub, sub + 1, re->nsub_ * sizeof sub[0]);
     return re;
   }
-  Regexp::ParseFlags pf = re->parse_flags();
-  re->Decref();
-  return new Regexp(kRegexpEmptyMatch, pf);
+  return internal::RegexpRef::Adopt(
+      new Regexp(kRegexpEmptyMatch, re->parse_flags()));
 }
 
 // Returns the leading string that re starts with.
@@ -843,8 +838,7 @@ void Regexp::RemoveLeadingString(Regexp* re, int n) {
     re = stk[--d];
     Regexp** sub = re->sub();
     if (sub[0]->op() == kRegexpEmptyMatch) {
-      sub[0]->Decref();
-      sub[0] = NULL;
+      internal::RegexpRef::Adopt(std::exchange(sub[0], nullptr)).reset();
       // Delete first element of concat.
       switch (re->nsub()) {
         case 0:
@@ -857,10 +851,8 @@ void Regexp::RemoveLeadingString(Regexp* re, int n) {
 
         case 2: {
           // Replace re with sub[1].
-          Regexp* old = sub[1];
-          sub[1] = NULL;
-          re->Swap(old);
-          old->Decref();
+          auto old = internal::RegexpRef::Adopt(std::exchange(sub[1], nullptr));
+          re->Swap(old.get());
           break;
         }
 
@@ -881,13 +873,13 @@ void Regexp::RemoveLeadingString(Regexp* re, int n) {
 // factoring that might have subsequently been performed on them. For a merged
 // character class, there are no suffixes, of course, so the field is ignored.
 struct Splice {
-  Splice(Regexp* prefix, Regexp** sub, int nsub)
-      : prefix(prefix),
+  Splice(internal::RegexpRef prefix, Regexp** sub, int nsub)
+      : prefix(std::move(prefix)),
         sub(sub),
         nsub(nsub),
         nsuffix(-1) {}
 
-  Regexp* prefix;
+  internal::RegexpRef prefix;
   Regexp** sub;
   int nsub;
   int nsuffix;
@@ -968,7 +960,7 @@ int Regexp::FactorAlternation(Regexp** sub, int nsub, ParseFlags flags) {
           case 2: {
             // Assemble the Splice prefix and the suffixes.
             Regexp* re[2];
-            re[0] = iter->prefix;
+            re[0] = iter->prefix.release();
             re[1] = Regexp::AlternateNoFactor(iter->sub, iter->nsuffix, flags);
             sub[out++] = Regexp::Concat(re, 2, flags);
             i += iter->nsub;
@@ -976,7 +968,7 @@ int Regexp::FactorAlternation(Regexp** sub, int nsub, ParseFlags flags) {
           }
           case 3:
             // Just use the Splice prefix.
-            sub[out++] = iter->prefix;
+            sub[out++] = iter->prefix.release();
             i += iter->nsub;
             break;
           default:
@@ -1068,10 +1060,10 @@ void FactorAlternationImpl::Round1(Regexp** sub, int nsub,
     } else if (i == start+1) {
       // Just one: don't bother factoring.
     } else {
-      Regexp* prefix = Regexp::LiteralString(rune, nrune, runeflags);
+      auto prefix = internal::RegexpRef::Adopt(Regexp::LiteralString(rune, nrune, runeflags));
       for (int j = start; j < i; j++)
         Regexp::RemoveLeadingString(sub[j], nrune);
-      splices->emplace_back(prefix, sub + start, i - start);
+      splices->emplace_back(std::move(prefix), sub + start, i - start);
     }
 
     // Prepare for next iteration (if there is one).
@@ -1134,10 +1126,11 @@ void FactorAlternationImpl::Round2(Regexp** sub, int nsub,
     } else if (i == start+1) {
       // Just one: don't bother factoring.
     } else {
-      Regexp* prefix = first->Incref();
+      auto prefix = internal::RegexpRef::Retain(first);
       for (int j = start; j < i; j++)
-        sub[j] = Regexp::RemoveLeadingRegexp(sub[j]);
-      splices->emplace_back(prefix, sub + start, i - start);
+        sub[j] = Regexp::RemoveLeadingRegexp(
+            internal::RegexpRef::Adopt(sub[j])).release();
+      splices->emplace_back(std::move(prefix), sub + start, i - start);
     }
 
     // Prepare for next iteration (if there is one).
@@ -1178,7 +1171,7 @@ void FactorAlternationImpl::Round3(Regexp** sub, int nsub,
     } else {
       CharClassBuilder ccb;
       for (int j = start; j < i; j++) {
-        Regexp* re = sub[j];
+        auto re = internal::RegexpRef::Adopt(std::exchange(sub[j], nullptr));
         if (re->op() == kRegexpCharClass) {
           CharClass* cc = re->cc();
           for (CharClass::iterator it = cc->begin(); it != cc->end(); ++it)
@@ -1199,10 +1192,10 @@ void FactorAlternationImpl::Round3(Regexp** sub, int nsub,
           RE2_LOG(DFATAL) << "RE2: unexpected op: " << re->op() << " "
                            << re->ToString();
         }
-        re->Decref();
       }
-      Regexp* re = Regexp::NewCharClass(ccb.GetCharClass(), flags & ~Regexp::FoldCase);
-      splices->emplace_back(re, sub + start, i - start);
+      auto merged = internal::RegexpRef::Adopt(
+          Regexp::NewCharClass(ccb.GetCharClass(), flags & ~Regexp::FoldCase));
+      splices->emplace_back(std::move(merged), sub + start, i - start);
     }
 
     // Prepare for next iteration (if there is one).
@@ -1242,13 +1235,13 @@ void Regexp::ParseState::DoCollapse(RegexpOp op) {
     if (child->op_ == op) {
       Regexp** sub_subs = child->sub();
       for (int k = child->nsub_ - 1; k >= 0; k--)
-        subs[--i] = sub_subs[k]->Incref();
+        subs[--i] = internal::RegexpRef::Retain(sub_subs[k]).release();
     } else {
       subs[--i] = FinishRegexp(std::move(child)).release();
     }
   }
 
-  internal::RegexpRef re(ConcatOrAlternate(op, subs.data(), n, flags_, true));
+  auto re = internal::RegexpRef::Adopt(ConcatOrAlternate(op, subs.data(), n, flags_, true));
   re->simple_ = re->ComputeSimple();
   PushStack(std::move(re));
 }
@@ -1929,7 +1922,7 @@ internal::RegexpRef Regexp::ParseState::ParseCharClass(
     return {};
   }
   bool negated = false;
-  internal::RegexpRef re(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
+  auto re = internal::RegexpRef::Adopt(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
   re->ccb_ = new CharClassBuilder;
   s->remove_prefix(1);  // '['
   if (!s->empty() && (*s)[0] == '^') {
@@ -2452,7 +2445,7 @@ Regexp* Regexp::Parse(re2::StringView s, ParseFlags global_flags,
         }
 
         if (t.size() >= 2 && (t[1] == 'p' || t[1] == 'P')) {
-          internal::RegexpRef re(new Regexp(kRegexpCharClass, ps.flags() & ~FoldCase));
+          auto re = internal::RegexpRef::Adopt(new Regexp(kRegexpCharClass, ps.flags() & ~FoldCase));
           re->ccb_ = new CharClassBuilder;
           switch (ParseUnicodeGroup(&t, ps.flags(), re->ccb_, status)) {
             case kParseOk:
@@ -2468,7 +2461,7 @@ Regexp* Regexp::Parse(re2::StringView s, ParseFlags global_flags,
 
         const UGroup* g = MaybeParsePerlCCEscape(&t, ps.flags());
         if (g != NULL) {
-          internal::RegexpRef re(new Regexp(kRegexpCharClass, ps.flags() & ~FoldCase));
+          auto re = internal::RegexpRef::Adopt(new Regexp(kRegexpCharClass, ps.flags() & ~FoldCase));
           re->ccb_ = new CharClassBuilder;
           AddUGroup(re->ccb_, g, g->sign, ps.flags());
           if (!ps.PushRegexp(std::move(re)))

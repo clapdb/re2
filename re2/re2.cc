@@ -227,7 +227,7 @@ void RE2::Init(re2::StringView pattern, const Options& options) {
   }
 
   RegexpStatus status;
-  entire_regexp_.reset(Regexp::Parse(
+  entire_regexp_ = internal::RegexpRef::Adopt(Regexp::Parse(
     *pattern_,
     static_cast<Regexp::ParseFlags>(options_.ParseFlags()),
     &status));
@@ -246,10 +246,10 @@ void RE2::Init(re2::StringView pattern, const Options& options) {
   re2::Regexp* suffix;
   if (entire_regexp_->RequiredPrefix(&prefix_, &foldcase, &suffix)) {
     prefix_foldcase_ = foldcase;
-    suffix_regexp_.reset(suffix);
+    suffix_regexp_ = internal::RegexpRef::Adopt(suffix);
   }
   else {
-    suffix_regexp_.reset(entire_regexp_->Incref());
+    suffix_regexp_ = internal::RegexpRef::Retain(entire_regexp_.get());
   }
 
   prefix_view_ = re2::StringView(prefix_);
@@ -296,10 +296,6 @@ re2::Prog* RE2::ReverseProg() const {
     }
   }, this);
   return rprog_.get();
-}
-
-void internal::DropRegexp::operator()(re2::Regexp* re) const noexcept {
-  re->Decref();
 }
 
 RE2::~RE2() = default;

@@ -561,13 +561,13 @@ TEST(NamedCaptures, ParseFailureWithPendingStack) {
   RegexpStatus status;
   const auto flags = Regexp::LikePerl;
   {
-    internal::RegexpRef re(Regexp::Parse(
+    auto re = internal::RegexpRef::Adopt(Regexp::Parse(
         "prefix(?P<outer>alpha|(?P<inner>[a-z]", flags, &status));
     EXPECT_FALSE(re);
     EXPECT_EQ(kRegexpMissingParen, status.code());
   }
   {
-    internal::RegexpRef re(Regexp::Parse(
+    auto re = internal::RegexpRef::Adopt(Regexp::Parse(
         "prefix(?P<outer>alpha|(?P<inner>[a-z", flags, &status));
     EXPECT_FALSE(re);
     EXPECT_EQ(kRegexpMissingBracket, status.code());

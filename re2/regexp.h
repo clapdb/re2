@@ -94,6 +94,10 @@
 #include "util/utf.h"
 
 namespace re2 {
+namespace internal {
+class RegexpRef;
+}  // namespace internal
+
 
 // Keep in sync with string list kOpcodeNames[] in testing/dump.cc
 enum RegexpOp {
@@ -525,7 +529,7 @@ class Regexp {
 
   // Removes LeadingRegexp(re) from re and returns the remainder.
   // Might edit re in place.
-  static Regexp* RemoveLeadingRegexp(Regexp* re);
+  static internal::RegexpRef RemoveLeadingRegexp(internal::RegexpRef re);
 
   // Simplifies an alternation of literal strings by factoring out
   // common prefixes.

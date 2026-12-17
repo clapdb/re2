@@ -289,14 +289,14 @@ TEST(TestSimplify, SimpleRegexps) {
 TEST(TestSimplify, SharedSubexpressionOutlivesOriginal) {
   RegexpStatus status;
   const auto flags = Regexp::LikePerl;
-  internal::RegexpRef child(Regexp::Parse("(ab){2}", flags, &status));
+  auto child = internal::RegexpRef::Adopt(Regexp::Parse("(ab){2}", flags, &status));
   ASSERT_TRUE(child);
   // Walk visits the first child and uses Copy for the second occurrence.
   Regexp* parts[] = {child->Incref(), child->Incref()};
-  internal::RegexpRef original(Regexp::Concat(parts, 2, flags));
+  auto original = internal::RegexpRef::Adopt(Regexp::Concat(parts, 2, flags));
   ASSERT_EQ(original->sub()[0], original->sub()[1]);
 
-  internal::RegexpRef rewritten(original->Simplify());
+  auto rewritten = internal::RegexpRef::Adopt(original->Simplify());
   ASSERT_TRUE(rewritten);
   original.reset();
   child.reset();

@@ -993,26 +993,28 @@ static bool IsAnchorStart(internal::RegexpRef& re, int depth) {
       break;
     case kRegexpConcat:
       if (re->nsub() > 0) {
-        sub.reset(re->sub()[0]->Incref());
+        sub = internal::RegexpRef::Retain(re->sub()[0]);
         if (IsAnchorStart(sub, depth + 1)) {
           PODArray<Regexp*> subcopy(re->nsub());
           subcopy[0] = sub.release();
           for (int i = 1; i < re->nsub(); i++)
-            subcopy[i] = re->sub()[i]->Incref();
-          re.reset(Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags()));
+            subcopy[i] = internal::RegexpRef::Retain(re->sub()[i]).release();
+          re = internal::RegexpRef::Adopt(
+              Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags()));
           return true;
         }
       }
       break;
     case kRegexpCapture:
-      sub.reset(re->sub()[0]->Incref());
+      sub = internal::RegexpRef::Retain(re->sub()[0]);
       if (IsAnchorStart(sub, depth + 1)) {
-        re.reset(Regexp::Capture(sub.release(), re->parse_flags(), re->cap()));
+        re = internal::RegexpRef::Adopt(
+            Regexp::Capture(sub.release(), re->parse_flags(), re->cap()));
         return true;
       }
       break;
     case kRegexpBeginText:
-      re.reset(Regexp::LiteralString(NULL, 0, re->parse_flags()));
+      re = internal::RegexpRef::Adopt(Regexp::LiteralString(NULL, 0, re->parse_flags()));
       return true;
   }
   return false;
@@ -1034,26 +1036,28 @@ static bool IsAnchorEnd(internal::RegexpRef& re, int depth) {
       break;
     case kRegexpConcat:
       if (re->nsub() > 0) {
-        sub.reset(re->sub()[re->nsub() - 1]->Incref());
+        sub = internal::RegexpRef::Retain(re->sub()[re->nsub() - 1]);
         if (IsAnchorEnd(sub, depth + 1)) {
           PODArray<Regexp*> subcopy(re->nsub());
           subcopy[re->nsub() - 1] = sub.release();
           for (int i = 0; i < re->nsub() - 1; i++)
-            subcopy[i] = re->sub()[i]->Incref();
-          re.reset(Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags()));
+            subcopy[i] = internal::RegexpRef::Retain(re->sub()[i]).release();
+          re = internal::RegexpRef::Adopt(
+              Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags()));
           return true;
         }
       }
       break;
     case kRegexpCapture:
-      sub.reset(re->sub()[0]->Incref());
+      sub = internal::RegexpRef::Retain(re->sub()[0]);
       if (IsAnchorEnd(sub, depth + 1)) {
-        re.reset(Regexp::Capture(sub.release(), re->parse_flags(), re->cap()));
+        re = internal::RegexpRef::Adopt(
+            Regexp::Capture(sub.release(), re->parse_flags(), re->cap()));
         return true;
       }
       break;
     case kRegexpEndText:
-      re.reset(Regexp::LiteralString(NULL, 0, re->parse_flags()));
+      re = internal::RegexpRef::Adopt(Regexp::LiteralString(NULL, 0, re->parse_flags()));
       return true;
   }
   return false;
@@ -1101,7 +1105,7 @@ Prog* Compiler::Compile(Regexp* re, bool reversed, int64_t max_mem) {
 
   // Simplify to remove things like counted repetitions
   // and character classes like \d.
-  internal::RegexpRef sre(re->Simplify());
+  auto sre = internal::RegexpRef::Adopt(re->Simplify());
   if (!sre)
     return NULL;
 
@@ -1200,7 +1204,7 @@ Prog* Compiler::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {
   Compiler c;
   c.Setup(re->parse_flags(), max_mem, anchor);
 
-  internal::RegexpRef sre(re->Simplify());
+  auto sre = internal::RegexpRef::Adopt(re->Simplify());
   if (!sre)
     return NULL;
 
