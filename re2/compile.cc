@@ -200,7 +200,7 @@ class Compiler : public Regexp::Walker<Frag> {
   Frag DotStar();
 
  private:
-  Prog* prog_;         // Program being built.
+  internal::UniquePtr<Prog> prog_;  // Program being built.
   bool failed_;        // Did we give up compiling?
   Encoding encoding_;  // Input encoding
   bool reversed_;      // Should program run backward over text?
@@ -221,7 +221,7 @@ class Compiler : public Regexp::Walker<Frag> {
 };
 
 Compiler::Compiler() {
-  prog_ = new Prog();
+  prog_.reset(new Prog());
   failed_ = false;
   encoding_ = kEncodingUTF8;
   reversed_ = false;
@@ -233,9 +233,7 @@ Compiler::Compiler() {
   max_ninst_ = 0;  // Caller must change
 }
 
-Compiler::~Compiler() {
-  delete prog_;
-}
+Compiler::~Compiler() = default;
 
 int Compiler::AllocInst(int n) {
   if (failed_ || ninst_ + n > max_ninst_) {
@@ -1193,9 +1191,7 @@ Prog* Compiler::Finish(Regexp* re) {
     prog_->set_dfa_mem(m);
   }
 
-  Prog* p = prog_;
-  prog_ = NULL;
-  return p;
+  return prog_.release();
 }
 
 // Converts Regexp to Prog.
@@ -1236,8 +1232,8 @@ Prog* Compiler::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {
   c.prog_->set_start(all.begin);
   c.prog_->set_start_unanchored(all.begin);
 
-  Prog* prog = c.Finish(re);
-  if (prog == NULL)
+  internal::UniquePtr<Prog> prog(c.Finish(re));
+  if (!prog)
     return NULL;
 
   // Make sure DFA has enough memory to operate,
@@ -1246,12 +1242,8 @@ Prog* Compiler::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {
   re2::StringView sp = "hello, world";
   prog->SearchDFA(sp, sp, Prog::kAnchored, Prog::kManyMatch,
                   NULL, &dfa_failed, NULL);
-  if (dfa_failed) {
-    delete prog;
-    return NULL;
-  }
-
-  return prog;
+  if (dfa_failed) return NULL;
+  return prog.release();
 }
 
 Prog* Prog::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {

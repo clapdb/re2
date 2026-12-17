@@ -202,6 +202,74 @@ inline bool operator>=(const String& a, StringView b) {
 }
 
 namespace internal {
+// A single owned object or reference. Stateless disposal costs no storage.
+// The owner never converts implicitly to a borrowed pointer.
+template <class T>
+struct DeleteObject {
+  void operator()(T* ptr) const noexcept {
+    static_assert(sizeof(T) > 0);
+    delete ptr;
+  }
+};
+
+template <class T, class Dispose = DeleteObject<T>>
+class UniquePtr {
+ public:
+  UniquePtr() noexcept = default;
+  explicit UniquePtr(T* ptr, Dispose dispose = {}) noexcept
+      : dispose_(dispose), ptr_(ptr) {}
+  UniquePtr(const UniquePtr&) = delete;
+  UniquePtr& operator=(const UniquePtr&) = delete;
+  UniquePtr(UniquePtr&& other) noexcept
+      : dispose_(other.dispose_), ptr_(other.release()) {}
+  UniquePtr& operator=(UniquePtr&& other) noexcept {
+    if (this != &other) {
+      // The incoming owner may be a member of the object being replaced.
+      UniquePtr incoming(std::move(other));
+      reset();
+      dispose_ = incoming.dispose_;
+      ptr_ = incoming.release();
+    }
+    return *this;
+  }
+  ~UniquePtr() {
+    if (ptr_) dispose_(ptr_);
+  }
+
+  explicit operator bool() const noexcept { return ptr_ != nullptr; }
+  bool operator==(std::nullptr_t) const noexcept { return !ptr_; }
+  T* get() const & noexcept { return ptr_; }
+  T* get() const && = delete;
+  T* operator->() const & noexcept { return ptr_; }
+  T* operator->() const && = delete;
+  T& operator*() const & noexcept { return *ptr_; }
+  T& operator*() const && = delete;
+  const Dispose& get_deleter() const noexcept { return dispose_; }
+
+  [[nodiscard]] T* release() noexcept {
+    return std::exchange(ptr_, nullptr);
+  }
+  void reset(T* ptr = nullptr) noexcept {
+    if (ptr == ptr_) return;
+    T* old = std::exchange(ptr_, ptr);
+    if (old) dispose_(old);
+  }
+
+ private:
+  [[no_unique_address]] Dispose dispose_{};
+  T* ptr_ = nullptr;
+};
+
+static_assert(sizeof(UniquePtr<int>) == sizeof(int*));
+
+template <class T>
+struct DeleteArray {
+  void operator()(T* ptr) const noexcept { delete[] ptr; }
+};
+
+template <class T>
+using ArrayOwner = UniquePtr<T, DeleteArray<T>>;
+
 template <class T>
 using Deque = stdb::container::devectra<T, Allocator<T>>;
 template <class>

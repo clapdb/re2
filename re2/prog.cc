@@ -120,17 +120,10 @@ Prog::Prog()
     prefix_size_(0),
     list_count_(0),
     bit_state_text_max_size_(0),
-    dfa_mem_(0),
-    dfa_first_(NULL),
-    dfa_longest_(NULL) {
+    dfa_mem_(0) {
 }
 
-Prog::~Prog() {
-  DeleteDFA(dfa_longest_);
-  DeleteDFA(dfa_first_);
-  if (prefix_foldcase_)
-    delete[] prefix_dfa_;
-}
+Prog::~Prog() = default;
 
 typedef SparseSet Workq;
 
@@ -933,7 +926,7 @@ static const size_t kShiftDFAFinal = 9;
 
 // This function takes the prefix as re2::String (i.e. not const re2::String&
 // as normal) because it's going to clobber it, so a temporary is convenient.
-static uint64_t* BuildShiftDFA(re2::String prefix) {
+static internal::ArrayOwner<uint64_t> BuildShiftDFA(re2::String prefix) {
   // This constant is for convenience now and also for correctness later when
   // we clobber the prefix, but still need to know how long it was initially.
   const size_t size = prefix.size();
@@ -981,7 +974,8 @@ static uint64_t* BuildShiftDFA(re2::String prefix) {
   // array of uint6_t; each array value will be multiplied by six in order to
   // avoid having to do so later in the hot loop as well as masking/shifting.
   // Credits for this technique: "Shift-based DFAs" on GitHub by Per Vognsen.
-  uint64_t* dfa = new uint64_t[256]{};
+  internal::ArrayOwner<uint64_t> table(new uint64_t[256]{});
+  uint64_t* dfa = table.get();
   // Record a transition from each state for each of the bytes of the prefix.
   // Note that all other input bytes go back to the initial state by default.
   for (size_t dcurr = 0; dcurr < size; ++dcurr) {
@@ -1009,7 +1003,7 @@ static uint64_t* BuildShiftDFA(re2::String prefix) {
   for (int b = 0; b < 256; ++b)
     dfa[b] |= static_cast<uint64_t>(kShiftDFAFinal * 6) << (kShiftDFAFinal * 6);
 
-  return dfa;
+  return table;
 }
 
 void Prog::ConfigurePrefixAccel(const re2::String& prefix,
@@ -1035,6 +1029,7 @@ const void* Prog::PrefixAccel_ShiftDFA(const void* data, size_t size) {
   if (size < prefix_size_)
     return NULL;
 
+  const uint64_t* table = prefix_dfa_.get();
   uint64_t curr = 0;
 
   // At the time of writing, rough benchmarks on a Broadwell machine showed
@@ -1052,14 +1047,14 @@ const void* Prog::PrefixAccel_ShiftDFA(const void* data, size_t size) {
       uint8_t b6 = p[6];
       uint8_t b7 = p[7];
 
-      uint64_t next0 = prefix_dfa_[b0];
-      uint64_t next1 = prefix_dfa_[b1];
-      uint64_t next2 = prefix_dfa_[b2];
-      uint64_t next3 = prefix_dfa_[b3];
-      uint64_t next4 = prefix_dfa_[b4];
-      uint64_t next5 = prefix_dfa_[b5];
-      uint64_t next6 = prefix_dfa_[b6];
-      uint64_t next7 = prefix_dfa_[b7];
+      uint64_t next0 = table[b0];
+      uint64_t next1 = table[b1];
+      uint64_t next2 = table[b2];
+      uint64_t next3 = table[b3];
+      uint64_t next4 = table[b4];
+      uint64_t next5 = table[b5];
+      uint64_t next6 = table[b6];
+      uint64_t next7 = table[b7];
 
       uint64_t curr0 = next0 >> (curr  & 63);
       uint64_t curr1 = next1 >> (curr0 & 63);
@@ -1096,7 +1091,7 @@ const void* Prog::PrefixAccel_ShiftDFA(const void* data, size_t size) {
   const uint8_t* endp = p + size;
   while (p != endp) {
     uint8_t b = *p++;
-    uint64_t next = prefix_dfa_[b];
+    uint64_t next = table[b];
     curr = next >> (curr & 63);
     if ((curr & 63) == kShiftDFAFinal * 6)
       return p-prefix_size_;

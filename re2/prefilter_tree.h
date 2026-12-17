@@ -129,7 +129,7 @@ class PrefilterTree {
   re2::Vector<int> unfiltered_;
 
   // vector of Prefilter for all regexps.
-  re2::Vector<Prefilter*> prefilter_vec_;
+  re2::Vector<internal::UniquePtr<Prefilter>> prefilter_vec_;
 
   // Atom index in returned strings to entry id mapping.
   re2::Vector<int> atom_index_to_id_;

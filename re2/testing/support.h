@@ -44,17 +44,17 @@ inline String CEscape(StringView s) {
 template <char... C>
 class ParsedFormat {
  public:
-  static std::unique_ptr<ParsedFormat> New(StringView f) {
+  static UniquePtr<ParsedFormat> New(StringView f) {
     size_t count = 0;
     for (size_t i = 0; i < f.size(); ++i)
       if (f[i] == '%') {
-        if (++i == f.size()) return nullptr;
+        if (++i == f.size()) return {};
         if (f[i] == '%') continue;
-        if (f[i] != 's') return nullptr;
+        if (f[i] != 's') return {};
         ++count;
       }
-    if (count != sizeof...(C)) return nullptr;
-    return std::unique_ptr<ParsedFormat>(new ParsedFormat(f));
+    if (count != sizeof...(C)) return {};
+    return UniquePtr<ParsedFormat>(new ParsedFormat(f));
   }
   StringView text() const { return StringView(f_); }
 

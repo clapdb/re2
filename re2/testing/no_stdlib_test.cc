@@ -239,7 +239,81 @@ static int CheckAliasedStringIteratorReplace() {
   return 0;
 }
 
+static int CheckOwners() {
+  struct CountRelease {
+    int* count;
+    void operator()(int*) const noexcept { ++*count; }
+  };
+  using Owner = re2::internal::UniquePtr<int, CountRelease>;
+  static_assert(!std::is_copy_constructible_v<Owner>);
+  static_assert(!std::is_copy_assignable_v<Owner>);
+  static_assert(std::is_nothrow_move_constructible_v<Owner>);
+  static_assert(std::is_nothrow_move_assignable_v<Owner>);
+  static_assert(!std::is_convertible_v<Owner, int*>);
+  int a = 1, b = 2, first = 0, second = 0;
+  {
+    Owner x(&a, {&first});
+    Owner y(&b, {&second});
+    x.reset(x.get());
+    VERIFY(first == 0);
+    y = std::move(x);
+    VERIFY(!x && *y == 1 && first == 0 && second == 1);
+    auto& alias = y;
+    y = std::move(alias);
+    VERIFY(y.get() == &a);
+    Owner z(std::move(y));
+    VERIFY(!y && z.release() == &a && !z);
+    z.reset(&a);
+  }
+  VERIFY(first == 1 && second == 1);
+
+  RE2 empty("abc");
+  VERIFY(empty.error().empty() && empty.error_arg().empty());
+  VERIFY(empty.NamedCapturingGroups().empty());
+  VERIFY(empty.CapturingGroupNames().empty());
+  RE2 bad("[", RE2::Quiet);
+  VERIFY(!bad.ok() && !bad.error().empty());
+  VERIFY(bad.NamedCapturingGroups().empty());
+  VERIFY(bad.CapturingGroupNames().empty());
+
+  re2::FilteredRE2 filters;
+  int id = -1;
+  VERIFY(filters.Add("[", RE2::Quiet, &id) != RE2::NoError);
+  VERIFY(id == -1 && filters.NumRegexps() == 0);
+  for (int i = 0; i < 40; ++i) {
+    VERIFY(filters.Add("x.*alpha.*beta", RE2::Quiet, &id) == RE2::NoError);
+    VERIFY(id == i);
+  }
+  const RE2* original = &filters.GetRE2(0);
+  re2::Vector<re2::String> atoms;
+  filters.Compile(&atoms);
+  re2::FilteredRE2 moved;
+  moved = std::move(filters);
+  VERIFY(filters.NumRegexps() == 0 && &moved.GetRE2(0) == original);
+  VERIFY(moved.SlowFirstMatch("xalphabeta") == 0);
+  VERIFY(filters.Add("again", RE2::Quiet, &id) == RE2::NoError && id == 0);
+
+  RE2::Set set(RE2::Quiet, RE2::UNANCHORED);
+  VERIFY(set.Add("ab.*c", nullptr) == 0);
+  VERIFY(set.Add("xyz", nullptr) == 1);
+  RE2::Set other(std::move(set));
+  VERIFY(other.Compile());
+  set = std::move(other);
+  VERIFY(set.Match("abc", nullptr));
+
+  RE2::Options limited(RE2::Quiet);
+  limited.set_max_mem(1);
+  RE2::Set failed(limited, RE2::UNANCHORED);
+  VERIFY(failed.Add("abc", nullptr) == 0);
+  VERIFY(!failed.Compile());
+  RE2::Set::ErrorInfo error;
+  VERIFY(!failed.Match("abc", nullptr, &error));
+  VERIFY(error.kind == RE2::Set::kOutOfMemory);
+  return 0;
+}
+
 int main() {
+  VERIFY(CheckOwners() == 0);
   VERIFY(CheckAliasedStringIteratorReplace() == 0);
   VERIFY(CheckAliasedStringIteratorAssign() == 0);
   VERIFY(CheckSinglePassStringConstruction() == 0);

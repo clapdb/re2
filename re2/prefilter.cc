@@ -22,109 +22,55 @@ static const bool ExtraDebug = false;
 // Initializes a Prefilter, allocating subs_ as necessary.
 Prefilter::Prefilter(Op op) {
   op_ = op;
-  subs_ = NULL;
   if (op_ == AND || op_ == OR)
-    subs_ = new re2::Vector<Prefilter*>;
+    subs_.reset(new Children);
 }
 
-// Destroys a Prefilter.
-Prefilter::~Prefilter() {
-  if (subs_) {
-    for (size_t i = 0; i < subs_->size(); i++)
-      delete (*subs_)[i];
-    delete subs_;
-    subs_ = NULL;
+Prefilter::~Prefilter() = default;
+
+// Consume redundant wrappers without recursive self-deletion.
+internal::UniquePtr<Prefilter> Prefilter::Simplify(Prefilter* root) {
+  internal::UniquePtr<Prefilter> node(root);
+  while (node->op_ == AND || node->op_ == OR) {
+    if (node->subs_->empty()) {
+      node->op_ = node->op_ == AND ? ALL : NONE;
+      break;
+    }
+    if (node->subs_->size() != 1) break;
+    node = std::move((*node->subs_)[0]);
   }
+  return node;
 }
 
-// Simplify if the node is an empty Or or And.
-Prefilter* Prefilter::Simplify() {
-  if (op_ != AND && op_ != OR) {
-    return this;
-  }
+// Consume both inputs, leaving only the simplified tree.
+Prefilter* Prefilter::AndOr(Op op, Prefilter* left, Prefilter* right) {
+  auto a = Simplify(left);
+  auto b = Simplify(right);
+  if (a->op() > b->op()) std::swap(a, b);
 
-  // Nothing left in the AND/OR.
-  if (subs_->empty()) {
-    if (op_ == AND)
-      op_ = ALL;  // AND of nothing is true
-    else
-      op_ = NONE;  // OR of nothing is false
-
-    return this;
-  }
-
-  // Just one subnode: throw away wrapper.
-  if (subs_->size() == 1) {
-    Prefilter* a = (*subs_)[0];
-    subs_->clear();
-    delete this;
-    return a->Simplify();
-  }
-
-  return this;
-}
-
-// Combines two Prefilters together to create an "op" (AND or OR).
-// The passed Prefilters will be part of the returned Prefilter or deleted.
-// Does lots of work to avoid creating unnecessarily complicated structures.
-Prefilter* Prefilter::AndOr(Op op, Prefilter* a, Prefilter* b) {
-  // If a, b can be rewritten as op, do so.
-  a = a->Simplify();
-  b = b->Simplify();
-
-  // Canonicalize: a->op <= b->op.
-  if (a->op() > b->op()) {
-    Prefilter* t = a;
-    a = b;
-    b = t;
-  }
-
-  // Trivial cases.
-  //    ALL AND b = b
-  //    NONE OR b = b
-  //    ALL OR b   = ALL
-  //    NONE AND b = NONE
-  // Don't need to look at b, because of canonicalization above.
-  // ALL and NONE are smallest opcodes.
+  // ALL and NONE sort before any other node.
   if (a->op() == ALL || a->op() == NONE) {
     if ((a->op() == ALL && op == AND) ||
-        (a->op() == NONE && op == OR)) {
-      delete a;
-      return b;
-    } else {
-      delete b;
-      return a;
-    }
+        (a->op() == NONE && op == OR))
+      return b.release();
+    return a.release();
   }
 
-  // If a and b match op, merge their contents.
-  if (a->op() == op && b->op() == op) {
-    for (size_t i = 0; i < b->subs()->size(); i++) {
-      Prefilter* bb = (*b->subs())[i];
-      a->subs()->push_back(bb);
-    }
-    b->subs()->clear();
-    delete b;
-    return a;
-  }
-
-  // If a already has the same op as the op that is under construction
-  // add in b (similarly if b already has the same op, add in a).
-  if (b->op() == op) {
-    Prefilter* t = a;
-    a = b;
-    b = t;
-  }
+  if (a->op() != op && b->op() == op) std::swap(a, b);
   if (a->op() == op) {
-    a->subs()->push_back(b);
-    return a;
+    if (b->op() == op) {
+      for (auto& child : *b->subs())
+        a->subs()->push_back(std::move(child));
+    } else {
+      a->subs()->push_back(std::move(b));
+    }
+    return a.release();
   }
 
-  // Otherwise just return the op.
-  Prefilter* c = new Prefilter(op);
-  c->subs()->push_back(a);
-  c->subs()->push_back(b);
-  return c;
+  internal::UniquePtr<Prefilter> result(new Prefilter(op));
+  result->subs()->push_back(std::move(a));
+  result->subs()->push_back(std::move(b));
+  return result.release();
 }
 
 Prefilter* Prefilter::And(Prefilter* a, Prefilter* b) {
@@ -245,27 +191,22 @@ class Prefilter::Info {
 
   // Accumulated Prefilter query that any
   // match for this regexp is guaranteed to match.
-  Prefilter* match_;
+  internal::UniquePtr<Prefilter> match_;
 };
 
 
 Prefilter::Info::Info()
-  : is_exact_(false),
-    match_(NULL) {
+  : is_exact_(false) {
 }
 
-Prefilter::Info::~Info() {
-  delete match_;
-}
+Prefilter::Info::~Info() = default;
 
 Prefilter* Prefilter::Info::TakeMatch() {
   if (is_exact_) {
-    match_ = Prefilter::OrStrings(&exact_);
+    match_.reset(Prefilter::OrStrings(&exact_));
     is_exact_ = false;
   }
-  Prefilter* m = match_;
-  match_ = NULL;
-  return m;
+  return match_.release();
 }
 
 // Format a Info in string form.
@@ -321,7 +262,7 @@ Prefilter::Info* Prefilter::Info::And(Info* a, Info* b) {
 
   Info *ab = new Info();
 
-  ab->match_ = Prefilter::And(a->TakeMatch(), b->TakeMatch());
+  ab->match_.reset(Prefilter::And(a->TakeMatch(), b->TakeMatch()));
   ab->is_exact_ = false;
   delete a;
   delete b;
@@ -347,7 +288,7 @@ Prefilter::Info* Prefilter::Info::Alt(Info* a, Info* b) {
     // one has is_exact_ = true, we move it to match_ and
     // then create a OR of a,b. The resulting Info has
     // is_exact_ = false.
-    ab->match_ = Prefilter::Or(a->TakeMatch(), b->TakeMatch());
+    ab->match_.reset(Prefilter::Or(a->TakeMatch(), b->TakeMatch()));
     ab->is_exact_ = false;
   }
 
@@ -361,7 +302,7 @@ Prefilter::Info* Prefilter::Info::Quest(Info *a) {
   Info *ab = new Info();
 
   ab->is_exact_ = false;
-  ab->match_ = new Prefilter(ALL);
+  ab->match_.reset(new Prefilter(ALL));
   delete a;
   return ab;
 }
@@ -377,7 +318,7 @@ Prefilter::Info* Prefilter::Info::Star(Info *a) {
 Prefilter::Info* Prefilter::Info::Plus(Info *a) {
   Info *ab = new Info();
 
-  ab->match_ = a->TakeMatch();
+  ab->match_.reset(a->TakeMatch());
   ab->is_exact_ = false;
 
   delete a;
@@ -414,14 +355,14 @@ Prefilter::Info* Prefilter::Info::LiteralLatin1(Rune r) {
 // Constructs Info for dot (any character) or \C (any byte).
 Prefilter::Info* Prefilter::Info::AnyCharOrAnyByte() {
   Prefilter::Info* info = new Prefilter::Info();
-  info->match_ = new Prefilter(ALL);
+  info->match_.reset(new Prefilter(ALL));
   return info;
 }
 
 // Constructs Prefilter::Info for no possible match.
 Prefilter::Info* Prefilter::Info::NoMatch() {
   Prefilter::Info* info = new Prefilter::Info();
-  info->match_ = new Prefilter(NONE);
+  info->match_.reset(new Prefilter(NONE));
   return info;
 }
 
@@ -431,7 +372,7 @@ Prefilter::Info* Prefilter::Info::NoMatch() {
 // strings being matched.
 Prefilter::Info* Prefilter::Info::AnyMatch() {
   Prefilter::Info *info = new Prefilter::Info();
-  info->match_ = new Prefilter(ALL);
+  info->match_.reset(new Prefilter(ALL));
   return info;
 }
 
@@ -673,7 +614,7 @@ re2::String Prefilter::DebugString() const {
       for (size_t i = 0; i < subs_->size(); i++) {
         if (i > 0)
           s += " ";
-        Prefilter* sub = (*subs_)[i];
+        Prefilter* sub = (*subs_)[i].get();
         s += sub ? sub->DebugString() : "<nil>";
       }
       return s;
@@ -683,7 +624,7 @@ re2::String Prefilter::DebugString() const {
       for (size_t i = 0; i < subs_->size(); i++) {
         if (i > 0)
           s += "|";
-        Prefilter* sub = (*subs_)[i];
+        Prefilter* sub = (*subs_)[i].get();
         s += sub ? sub->DebugString() : "<nil>";
       }
       s += ")";

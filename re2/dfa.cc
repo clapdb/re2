@@ -312,8 +312,8 @@ class DFA {
   re2::internal::Mutex mutex_;  // mutex_ >= cache_mutex_.r
 
   // Scratch areas, protected by mutex_.
-  Workq* q0_;             // Two pre-allocated work queues.
-  Workq* q1_;
+  internal::UniquePtr<Workq> q0_;  // Two pre-allocated work queues.
+  internal::UniquePtr<Workq> q1_;
   PODArray<int> stack_;   // Pre-allocated stack for AddToQueue
 
   // State* cache.  Many threads use and add to the cache simultaneously,
@@ -408,8 +408,6 @@ DFA::DFA(Prog* prog, Prog::MatchKind kind, int64_t max_mem)
   : prog_(prog),
     kind_(kind),
     init_failed_(false),
-    q0_(NULL),
-    q1_(NULL),
     mem_budget_(max_mem) {
   if (ExtraDebug)
     re2::internal::FPrintF(stderr, "\nkind %d\n%s\n", kind_, prog_->DumpUnanchored());
@@ -448,14 +446,12 @@ DFA::DFA(Prog* prog, Prog::MatchKind kind, int64_t max_mem)
     return;
   }
 
-  q0_ = new Workq(prog_->size(), nmark);
-  q1_ = new Workq(prog_->size(), nmark);
+  q0_.reset(new Workq(prog_->size(), nmark));
+  q1_.reset(new Workq(prog_->size(), nmark));
   stack_ = PODArray<int>(nstack);
 }
 
 DFA::~DFA() {
-  delete q0_;
-  delete q1_;
   ClearCache();
 }
 
@@ -1036,7 +1032,7 @@ DFA::State* DFA::RunStateOnByte(State* state, int c) {
     return ns;
 
   // Convert state into Workq.
-  StateToWorkq(state, q0_);
+  StateToWorkq(state, q0_.get());
 
   // Flags marking the kinds of empty-width things (^ $ etc)
   // around this byte.  Before the byte we have the flags recorded
@@ -1071,12 +1067,12 @@ DFA::State* DFA::RunStateOnByte(State* state, int c) {
   // Okay, finally ready to run.
   // Only useful to rerun on empty string if there are new, useful flags.
   if (beforeflag & ~oldbeforeflag & needflag) {
-    RunWorkqOnEmptyString(q0_, q1_, beforeflag);
+    RunWorkqOnEmptyString(q0_.get(), q1_.get(), beforeflag);
     using std::swap;
     swap(q0_, q1_);
   }
   bool ismatch = false;
-  RunWorkqOnByte(q0_, q1_, c, afterflag, &ismatch);
+  RunWorkqOnByte(q0_.get(), q1_.get(), c, afterflag, &ismatch);
   using std::swap;
   swap(q0_, q1_);
 
@@ -1088,9 +1084,9 @@ DFA::State* DFA::RunStateOnByte(State* state, int c) {
     flag |= kFlagLastWord;
 
   if (ismatch && kind_ == Prog::kManyMatch)
-    ns = WorkqToCachedState(q0_, q1_, flag);
+    ns = WorkqToCachedState(q0_.get(), q1_.get(), flag);
   else
-    ns = WorkqToCachedState(q0_, NULL, flag);
+    ns = WorkqToCachedState(q0_.get(), NULL, flag);
 
   // Flush ns before linking to it.
   // Write barrier before updating state->next_ so that the
@@ -1206,7 +1202,6 @@ void DFA::ResetCache(RWLocker* cache_lock) {
 class DFA::StateSaver {
  public:
   explicit StateSaver(DFA* dfa, State* state);
-  ~StateSaver();
 
   // Recreates and returns a state equivalent to the
   // original state passed to the constructor.
@@ -1218,8 +1213,7 @@ class DFA::StateSaver {
 
  private:
   DFA* dfa_;         // the DFA to use
-  int* inst_;        // saved info from State
-  int ninst_;
+  PODArray<int> inst_;  // Saved instructions from State.
   uint32_t flag_;
   bool is_special_;  // whether original state was special
   State* special_;   // if is_special_, the original state
@@ -1231,8 +1225,6 @@ class DFA::StateSaver {
 DFA::StateSaver::StateSaver(DFA* dfa, State* state) {
   dfa_ = dfa;
   if (state <= SpecialStateMax) {
-    inst_ = NULL;
-    ninst_ = 0;
     flag_ = 0;
     is_special_ = true;
     special_ = state;
@@ -1241,21 +1233,15 @@ DFA::StateSaver::StateSaver(DFA* dfa, State* state) {
   is_special_ = false;
   special_ = NULL;
   flag_ = state->flag_;
-  ninst_ = state->ninst_;
-  inst_ = new int[ninst_];
-  memmove(inst_, state->inst_, ninst_*sizeof inst_[0]);
-}
-
-DFA::StateSaver::~StateSaver() {
-  if (!is_special_)
-    delete[] inst_;
+  inst_ = PODArray<int>(state->ninst_);
+  memmove(inst_.data(), state->inst_, inst_.size() * sizeof inst_[0]);
 }
 
 DFA::State* DFA::StateSaver::Restore() {
   if (is_special_)
     return special_;
   re2::internal::MutexLock l(dfa_->mutex_);
-  State* s = dfa_->CachedState(inst_, ninst_, flag_);
+  State* s = dfa_->CachedState(inst_.data(), inst_.size(), flag_);
   if (s == NULL)
     RE2_LOG(DFATAL) << "StateSaver failed to restore state.";
   return s;
@@ -1723,10 +1709,10 @@ bool DFA::AnalyzeSearchHelper(SearchParams* params, StartInfo* info,
     return true;
 
   q0_->clear();
-  AddToQueue(q0_,
+  AddToQueue(q0_.get(),
              params->anchored ? prog_->start() : prog_->start_unanchored(),
              flags);
-  start = WorkqToCachedState(q0_, NULL, flags);
+  start = WorkqToCachedState(q0_.get(), NULL, flags);
   if (start == NULL)
     return false;
 
@@ -1795,26 +1781,26 @@ DFA* Prog::GetDFA(MatchKind kind) {
   // "first match" searches.
   if (kind == kFirstMatch) {
     re2::internal::call_once(dfa_first_once_, [](Prog* prog) {
-      prog->dfa_first_ = new DFA(prog, kFirstMatch, prog->dfa_mem_ / 2);
+      prog->dfa_first_.reset(new DFA(prog, kFirstMatch, prog->dfa_mem_ / 2));
     }, this);
-    return dfa_first_;
+    return dfa_first_.get();
   } else if (kind == kManyMatch) {
     re2::internal::call_once(dfa_first_once_, [](Prog* prog) {
-      prog->dfa_first_ = new DFA(prog, kManyMatch, prog->dfa_mem_);
+      prog->dfa_first_.reset(new DFA(prog, kManyMatch, prog->dfa_mem_));
     }, this);
-    return dfa_first_;
+    return dfa_first_.get();
   } else {
     re2::internal::call_once(dfa_longest_once_, [](Prog* prog) {
       if (!prog->reversed_)
-        prog->dfa_longest_ = new DFA(prog, kLongestMatch, prog->dfa_mem_ / 2);
+        prog->dfa_longest_.reset(new DFA(prog, kLongestMatch, prog->dfa_mem_ / 2));
       else
-        prog->dfa_longest_ = new DFA(prog, kLongestMatch, prog->dfa_mem_);
+        prog->dfa_longest_.reset(new DFA(prog, kLongestMatch, prog->dfa_mem_));
     }, this);
-    return dfa_longest_;
+    return dfa_longest_.get();
   }
 }
 
-void Prog::DeleteDFA(DFA* dfa) {
+void Prog::DeleteDFA::operator()(DFA* dfa) const noexcept {
   delete dfa;
 }
 

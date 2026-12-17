@@ -38,14 +38,11 @@ class Prefilter {
   int unique_id() const { return unique_id_; }
 
   // The children of the Prefilter node.
-  re2::Vector<Prefilter*>* subs() {
+  using Children = re2::Vector<internal::UniquePtr<Prefilter>>;
+  Children* subs() {
     RE2_DCHECK(op_ == AND || op_ == OR);
-    return subs_;
+    return subs_.get();
   }
-
-  // Set the children vector. Prefilter takes ownership of subs and
-  // subs_ will be deleted when Prefilter is deleted.
-  void set_subs(re2::Vector<Prefilter*>* subs) { subs_ = subs; }
 
   // Given a RE2, return a Prefilter. The caller takes ownership of
   // the Prefilter and should deallocate it. Returns NULL if Prefilter
@@ -128,7 +125,7 @@ class Prefilter {
 
   static Info* BuildInfo(Regexp* re);
 
-  Prefilter* Simplify();
+  static internal::UniquePtr<Prefilter> Simplify(Prefilter* root);
 
   // Removes redundant strings from the set. A string is redundant if
   // any of the other strings appear as a substring. The empty string
@@ -143,7 +140,7 @@ class Prefilter {
   Op op_;
 
   // Sub-matches for AND or OR Prefilter.
-  re2::Vector<Prefilter*>* subs_;
+  internal::UniquePtr<Children> subs_;
 
   // Actual string to match in leaf node.
   re2::String atom_;

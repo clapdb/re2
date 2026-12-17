@@ -5,7 +5,6 @@
 #ifndef RE2_SET_H_
 #define RE2_SET_H_
 
-#include <memory>
 #include <utility>
 
 #include "re2/support.h"
@@ -74,14 +73,14 @@ class RE2::Set {
              ErrorInfo* error_info) const;
 
  private:
-  typedef std::pair<re2::String, re2::Regexp*> Elem;
+  typedef std::pair<re2::String, internal::RegexpRef> Elem;
 
   RE2::Options options_;
   RE2::Anchor anchor_;
   re2::Vector<Elem> elem_;
   bool compiled_;
   int size_;
-  std::unique_ptr<re2::Prog> prog_;
+  internal::UniquePtr<re2::Prog> prog_;
 };
 
 }  // namespace re2

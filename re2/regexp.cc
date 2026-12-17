@@ -577,20 +577,17 @@ int Regexp::NumCaptures() {
 // Walker class to build map of named capture groups and their indices.
 class NamedCapturesWalker : public Regexp::Walker<Ignored> {
  public:
-  NamedCapturesWalker() : map_(NULL) {}
-  ~NamedCapturesWalker() { delete map_; }
+  NamedCapturesWalker() = default;
 
   re2::Map<re2::String, int>* TakeMap() {
-    re2::Map<re2::String, int>* m = map_;
-    map_ = NULL;
-    return m;
+    return map_.release();
   }
 
   virtual Ignored PreVisit(Regexp* re, Ignored ignored, bool* stop) {
     if (re->op() == kRegexpCapture && re->name() != NULL) {
       // Allocate map once we find a name.
-      if (map_ == NULL)
-        map_ = new re2::Map<re2::String, int>;
+      if (!map_)
+        map_.reset(new re2::Map<re2::String, int>);
 
       // Record first occurrence of each name.
       // (The rule is that if you have the same name
@@ -609,7 +606,7 @@ class NamedCapturesWalker : public Regexp::Walker<Ignored> {
   }
 
  private:
-  re2::Map<re2::String, int>* map_;
+  internal::UniquePtr<re2::Map<re2::String, int>> map_;
 
   NamedCapturesWalker(const NamedCapturesWalker&) = delete;
   NamedCapturesWalker& operator=(const NamedCapturesWalker&) = delete;
@@ -624,20 +621,17 @@ re2::Map<re2::String, int>* Regexp::NamedCaptures() {
 // Walker class to build map from capture group indices to their names.
 class CaptureNamesWalker : public Regexp::Walker<Ignored> {
  public:
-  CaptureNamesWalker() : map_(NULL) {}
-  ~CaptureNamesWalker() { delete map_; }
+  CaptureNamesWalker() = default;
 
   re2::Map<int, re2::String>* TakeMap() {
-    re2::Map<int, re2::String>* m = map_;
-    map_ = NULL;
-    return m;
+    return map_.release();
   }
 
   virtual Ignored PreVisit(Regexp* re, Ignored ignored, bool* stop) {
     if (re->op() == kRegexpCapture && re->name() != NULL) {
       // Allocate map once we find a name.
-      if (map_ == NULL)
-        map_ = new re2::Map<int, re2::String>;
+      if (!map_)
+        map_.reset(new re2::Map<int, re2::String>);
 
       (*map_)[re->cap()] = *re->name();
     }
@@ -653,7 +647,7 @@ class CaptureNamesWalker : public Regexp::Walker<Ignored> {
   }
 
  private:
-  re2::Map<int, re2::String>* map_;
+  internal::UniquePtr<re2::Map<int, re2::String>> map_;
 
   CaptureNamesWalker(const CaptureNamesWalker&) = delete;
   CaptureNamesWalker& operator=(const CaptureNamesWalker&) = delete;

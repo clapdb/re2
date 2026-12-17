@@ -21,7 +21,6 @@
 // or AllMatches with a vector of indices of strings that were found
 // in the text to get the actual regexp matches.
 
-#include <memory>
 
 #include "re2/support.h"
 #include "re2/re2.h"
@@ -99,13 +98,13 @@ class FilteredRE2 {
                            re2::Vector<int>* passed_regexps);
 
   // All the regexps in the FilteredRE2.
-  re2::Vector<RE2*> re2_vec_;
+  re2::Vector<internal::UniquePtr<RE2>> re2_vec_;
 
   // Has the FilteredRE2 been compiled using Compile()
   bool compiled_;
 
   // An AND-OR tree of string atoms used for filtering regexps.
-  std::unique_ptr<PrefilterTree> prefilter_tree_;
+  internal::UniquePtr<PrefilterTree> prefilter_tree_;
 };
 
 }  // namespace re2

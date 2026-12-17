@@ -7,7 +7,6 @@
 
 #include "re2/support.h"
 
-#include <memory>
 #include <type_traits>
 
 namespace re2 {
@@ -32,7 +31,7 @@ class PODArray {
   }
 
   T& operator[](int pos) const {
-    return ptr_[pos];
+    return data()[pos];
   }
 
  private:
@@ -49,7 +48,7 @@ class PODArray {
     int len_;
   };
 
-  std::unique_ptr<T[], Deleter> ptr_;
+  internal::UniquePtr<T, Deleter> ptr_;
 };
 
 }  // namespace re2

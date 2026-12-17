@@ -27,22 +27,16 @@ PrefilterTree::PrefilterTree(int min_atom_len)
       min_atom_len_(min_atom_len) {
 }
 
-PrefilterTree::~PrefilterTree() {
-  for (size_t i = 0; i < prefilter_vec_.size(); i++)
-    delete prefilter_vec_[i];
-}
+PrefilterTree::~PrefilterTree() = default;
 
 void PrefilterTree::Add(Prefilter* prefilter) {
+  internal::UniquePtr<Prefilter> root(prefilter);
   if (compiled_) {
     RE2_LOG(DFATAL) << "Add called after Compile.";
     return;
   }
-  if (prefilter != NULL && !KeepNode(prefilter)) {
-    delete prefilter;
-    prefilter = NULL;
-  }
-
-  prefilter_vec_.push_back(prefilter);
+  if (root && !KeepNode(root.get())) root.reset();
+  prefilter_vec_.push_back(std::move(root));
 }
 
 void PrefilterTree::Compile(re2::Vector<re2::String>* atom_vec) {
@@ -90,13 +84,13 @@ bool PrefilterTree::KeepNode(Prefilter* node) const {
       return node->atom().size() >= static_cast<size_t>(min_atom_len_);
 
     case Prefilter::AND: {
-      int j = 0;
-      re2::Vector<Prefilter*>* subs = node->subs();
+      size_t j = 0;
+      auto* subs = node->subs();
       for (size_t i = 0; i < subs->size(); i++)
-        if (KeepNode((*subs)[i]))
-          (*subs)[j++] = (*subs)[i];
-        else
-          delete (*subs)[i];
+        if (KeepNode((*subs)[i].get())) {
+          if (j != i) (*subs)[j] = std::move((*subs)[i]);
+          ++j;
+        }
 
       subs->resize(j);
       return j > 0;
@@ -104,7 +98,7 @@ bool PrefilterTree::KeepNode(Prefilter* node) const {
 
     case Prefilter::OR:
       for (size_t i = 0; i < node->subs()->size(); i++)
-        if (!KeepNode((*node->subs())[i]))
+        if (!KeepNode((*node->subs())[i].get()))
           return false;
       return true;
   }
@@ -120,7 +114,7 @@ void PrefilterTree::AssignUniqueIds(NodeSet* nodes,
 
   // Add the top level nodes of each regexp prefilter.
   for (size_t i = 0; i < prefilter_vec_.size(); i++) {
-    Prefilter* f = prefilter_vec_[i];
+    Prefilter* f = prefilter_vec_[i].get();
     if (f == NULL)
       unfiltered_.push_back(static_cast<int>(i));
 
@@ -135,9 +129,9 @@ void PrefilterTree::AssignUniqueIds(NodeSet* nodes,
     if (f == NULL)
       continue;
     if (f->op() == Prefilter::AND || f->op() == Prefilter::OR) {
-      const re2::Vector<Prefilter*>& subs = *f->subs();
+      const auto& subs = *f->subs();
       for (size_t j = 0; j < subs.size(); j++)
-        v.push_back(subs[j]);
+        v.push_back(subs[j].get());
     }
   }
 
@@ -205,9 +199,9 @@ void PrefilterTree::AssignUniqueIds(NodeSet* nodes,
 
   // For top level nodes, populate regexp id.
   for (size_t i = 0; i < prefilter_vec_.size(); i++) {
-    if (prefilter_vec_[i] == NULL)
+    if (!prefilter_vec_[i])
       continue;
-    int id = CanonicalNode(nodes, prefilter_vec_[i])->unique_id();
+    int id = CanonicalNode(nodes, prefilter_vec_[i].get())->unique_id();
     RE2_DCHECK_LE(0, id);
     Entry* entry = &entries_[id];
     entry->regexps.push_back(static_cast<int>(i));
@@ -327,7 +321,7 @@ void PrefilterTree::PropagateMatch(const re2::Vector<int>& atom_ids,
 
 // Debugging help.
 void PrefilterTree::PrintPrefilter(int regexpid) {
-  RE2_LOG(ERROR) << DebugNodeString(prefilter_vec_[regexpid]);
+  RE2_LOG(ERROR) << DebugNodeString(prefilter_vec_[regexpid].get());
 }
 
 void PrefilterTree::PrintDebugInfo(NodeSet* nodes) {
@@ -362,7 +356,7 @@ re2::String PrefilterTree::DebugNodeString(Prefilter* node) const {
         node_string += ',';
       node_string += re2::internal::StrFormat("%d", (*node->subs())[i]->unique_id());
       node_string += ":";
-      node_string += DebugNodeString((*node->subs())[i]);
+      node_string += DebugNodeString((*node->subs())[i].get());
     }
     node_string += ")";
   }

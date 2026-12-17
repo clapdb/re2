@@ -225,6 +225,13 @@
 namespace re2 {
 class Prog;
 class Regexp;
+namespace internal {
+// One reference, even when the entire expression and its suffix coincide.
+struct DropRegexp {
+  void operator()(Regexp* re) const noexcept;
+};
+using RegexpRef = UniquePtr<Regexp, DropRegexp>;
+}  // namespace internal
 }  // namespace re2
 
 namespace re2 {
@@ -309,7 +316,7 @@ class RE2 {
 
   // If RE2 could not be created properly, returns an error string.
   // Else returns the empty string.
-  const re2::String& error() const { return *error_; }
+  const re2::String& error() const;
 
   // If RE2 could not be created properly, returns an error code.
   // Else returns RE2::NoError (== 0).
@@ -317,7 +324,7 @@ class RE2 {
 
   // If RE2 could not be created properly, returns the offending
   // portion of the regexp.
-  const re2::String& error_arg() const { return *error_arg_; }
+  const re2::String& error_arg() const;
 
   // Returns the program size, a very approximate measure of a regexp's "cost".
   // Larger numbers are more expensive than smaller numbers.
@@ -333,7 +340,7 @@ class RE2 {
   // Returns the underlying Regexp; not for general use.
   // Returns entire_regexp_ so that callers don't need
   // to know about prefix_ and prefix_foldcase_.
-  re2::Regexp* Regexp() const { return entire_regexp_; }
+  re2::Regexp* Regexp() const { return entire_regexp_.get(); }
 
   /***** The array-based matching interface ******/
 
@@ -777,12 +784,12 @@ class RE2 {
   re2::Prog* ReverseProg() const;
 
   // First cache line is relatively cold fields.
-  const re2::String* pattern_;    // string regular expression
+  internal::UniquePtr<const re2::String> pattern_;
   Options options_;               // option flags
-  re2::Regexp* entire_regexp_;    // parsed regular expression
-  re2::Regexp* suffix_regexp_;    // parsed regular expression, prefix_ removed
-  const re2::String* error_;      // error indicator (or points to empty string)
-  const re2::String* error_arg_;  // fragment of regexp showing error (or ditto)
+  internal::RegexpRef entire_regexp_;
+  internal::RegexpRef suffix_regexp_;
+  internal::UniquePtr<const re2::String> error_;
+  internal::UniquePtr<const re2::String> error_arg_;
 
   // Second cache line is relatively hot fields.
   // These are ordered oddly to pack everything.
@@ -793,14 +800,14 @@ class RE2 {
   bool prefix_foldcase_ : 1;      // prefix_ is ASCII case-insensitive
   re2::StringView prefix_view_;    // cached view avoids decoding smallstring in Match
   re2::String prefix_;            // required prefix (before suffix_regexp_)
-  re2::Prog* prog_;               // compiled program for regexp
+  internal::UniquePtr<re2::Prog> prog_;
 
   // Reverse Prog for DFA execution only
-  mutable re2::Prog* rprog_;
+  mutable internal::UniquePtr<re2::Prog> rprog_;
   // Map from capture names to indices
-  mutable const re2::Map<re2::String, int>* named_groups_;
+  mutable internal::UniquePtr<const re2::Map<re2::String, int>> named_groups_;
   // Map from capture indices to names
-  mutable const re2::Map<int, re2::String>* group_names_;
+  mutable internal::UniquePtr<const re2::Map<int, re2::String>> group_names_;
 
   mutable re2::internal::once_flag rprog_once_;
   mutable re2::internal::once_flag named_groups_once_;
