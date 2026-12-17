@@ -24,6 +24,7 @@
 
 #include "re2/support.h"
 #include "re2/pod_array.h"
+#include "re2/re2.h"
 #include "re2/regexp.h"
 #include "re2/unicode_casefold.h"
 #include "re2/unicode_groups.h"
@@ -46,8 +47,7 @@ void Regexp::FUZZING_ONLY_set_maximum_repeat_count(int i) {
 }
 
 // Regular expression parse state.
-// The list of parsed regexps so far is maintained as a vector of
-// Regexp pointers called the stack.  Left parenthesis and vertical
+// The parse stack owns one reference per node, linked through Regexp::down_.  Left parenthesis and vertical
 // bar markers are also placed on the stack, as Regexps with
 // non-standard opcodes.
 // Scanning a left parenthesis causes the parser to push a left parenthesis
@@ -78,7 +78,7 @@ class Regexp::ParseState {
 
   // Pushes the given regular expression onto the stack.
   // Could check for too much memory used here.
-  bool PushRegexp(Regexp* re);
+  bool PushRegexp(internal::RegexpRef re);
 
   // Pushes the literal rune r onto the stack.
   bool PushLiteral(Rune r);
@@ -122,22 +122,15 @@ class Regexp::ParseState {
   bool DoRightParen();
 
   // Processes the end of input, returning the final regexp.
-  Regexp* DoFinish();
+  internal::RegexpRef DoFinish();
 
   // Finishes the regexp if necessary, preparing it for use
   // in a more complicated expression.
   // If it is a CharClassBuilder, converts into a CharClass.
-  Regexp* FinishRegexp(Regexp*);
+  internal::RegexpRef FinishRegexp(internal::RegexpRef re);
 
-  // These routines don't manipulate the parse stack
-  // directly, but they do need to look at flags_.
-  // ParseCharClass also manipulates the internals of Regexp
-  // while creating *out_re.
-
-  // Parse a character class into *out_re.
-  // Removes parsed text from s.
-  bool ParseCharClass(re2::StringView* s, Regexp** out_re,
-                      RegexpStatus* status);
+  // Parses a character class and consumes its input.
+  internal::RegexpRef ParseCharClass(re2::StringView* s, RegexpStatus* status);
 
   // Parse a character class character into *rp.
   // Removes parsed text from s.
@@ -169,6 +162,11 @@ class Regexp::ParseState {
   bool MaybeConcatString(int r, ParseFlags flags);
 
 private:
+  // Keep the intrusive links inside ParseState. A popped node is detached
+  // before its reference can be released or transferred into the AST.
+  [[nodiscard]] internal::RegexpRef PopStack();
+  void PushStack(internal::RegexpRef re);
+
   ParseFlags flags_;
   re2::StringView whole_regexp_;
   RegexpStatus* status_;
@@ -195,31 +193,35 @@ Regexp::ParseState::ParseState(ParseFlags flags,
     rune_max_ = Runemax;
 }
 
-// Cleans up by freeing all the regexps on the stack.
 Regexp::ParseState::~ParseState() {
-  Regexp* next;
-  for (Regexp* re = stacktop_; re != NULL; re = next) {
-    next = re->down_;
-    re->down_ = NULL;
-    if (re->op() == kLeftParen)
-      delete re->name_;
-    re->Decref();
+  while (stacktop_) {
+    auto re = PopStack();
+    if (re->op() == kLeftParen) {
+      // Unclosed capture markers still hold their names.
+      delete std::exchange(re->name_, nullptr);
+    }
   }
+}
+
+internal::RegexpRef Regexp::ParseState::PopStack() {
+  internal::RegexpRef re(stacktop_);
+  stacktop_ = std::exchange(re->down_, nullptr);
+  return re;
+}
+
+void Regexp::ParseState::PushStack(internal::RegexpRef re) {
+  re->down_ = stacktop_;
+  stacktop_ = re.release();
 }
 
 // Finishes the regexp if necessary, preparing it for use in
 // a more complex expression.
 // If it is a CharClassBuilder, converts into a CharClass.
-Regexp* Regexp::ParseState::FinishRegexp(Regexp* re) {
-  if (re == NULL)
-    return NULL;
-  re->down_ = NULL;
+internal::RegexpRef Regexp::ParseState::FinishRegexp(internal::RegexpRef re) {
 
   if (re->op_ == kRegexpCharClass && re->ccb_ != NULL) {
-    CharClassBuilder* ccb = re->ccb_;
-    re->ccb_ = NULL;
-    re->cc_ = ccb->GetCharClass();
-    delete ccb;
+    internal::UniquePtr<CharClassBuilder> builder(std::exchange(re->ccb_, nullptr));
+    re->cc_ = builder->GetCharClass();
   }
 
   return re;
@@ -227,7 +229,7 @@ Regexp* Regexp::ParseState::FinishRegexp(Regexp* re) {
 
 // Pushes the given regular expression onto the stack.
 // Could check for too much memory used here.
-bool Regexp::ParseState::PushRegexp(Regexp* re) {
+bool Regexp::ParseState::PushRegexp(internal::RegexpRef re) {
   MaybeConcatString(-1, NoParseFlags);
 
   // Special case: a character class of one character is just
@@ -239,14 +241,12 @@ bool Regexp::ParseState::PushRegexp(Regexp* re) {
     re->ccb_->RemoveAbove(rune_max_);
     if (re->ccb_->size() == 1) {
       Rune r = re->ccb_->begin()->lo;
-      re->Decref();
-      re = new Regexp(kRegexpLiteral, flags_);
+      re.reset(new Regexp(kRegexpLiteral, flags_));
       re->rune_ = r;
     } else if (re->ccb_->size() == 2) {
       Rune r = re->ccb_->begin()->lo;
       if ('A' <= r && r <= 'Z' && re->ccb_->Contains(r + 'a' - 'A')) {
-        re->Decref();
-        re = new Regexp(kRegexpLiteral, flags_ | FoldCase);
+        re.reset(new Regexp(kRegexpLiteral, flags_ | FoldCase));
         re->rune_ = r + 'a' - 'A';
       }
     }
@@ -254,8 +254,7 @@ bool Regexp::ParseState::PushRegexp(Regexp* re) {
 
   if (!IsMarker(re->op()))
     re->simple_ = re->ComputeSimple();
-  re->down_ = stacktop_;
-  stacktop_ = re;
+  PushStack(std::move(re));
   return true;
 }
 
@@ -406,13 +405,13 @@ bool Regexp::ParseState::PushLiteral(Rune r) {
   if (flags_ & FoldCase) {
     if (flags_ & Latin1 && (('A' <= r && r <= 'Z') ||
                             ('a' <= r && r <= 'z'))) {
-      Regexp* re = new Regexp(kRegexpCharClass, flags_ & ~FoldCase);
+      internal::RegexpRef re(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
       re->ccb_ = new CharClassBuilder;
       AddFoldedRangeLatin1(re->ccb_, r, r);
-      return PushRegexp(re);
+      return PushRegexp(std::move(re));
     }
     if (!(flags_ & Latin1) && CycleFoldRune(r) != r) {
-      Regexp* re = new Regexp(kRegexpCharClass, flags_ & ~FoldCase);
+      internal::RegexpRef re(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
       re->ccb_ = new CharClassBuilder;
       Rune r1 = r;
       do {
@@ -421,21 +420,21 @@ bool Regexp::ParseState::PushLiteral(Rune r) {
         }
         r = CycleFoldRune(r);
       } while (r != r1);
-      return PushRegexp(re);
+      return PushRegexp(std::move(re));
     }
   }
 
   // Exclude newline if applicable.
   if ((flags_ & NeverNL) && r == '\n')
-    return PushRegexp(new Regexp(kRegexpNoMatch, flags_));
+    return PushRegexp(internal::RegexpRef(new Regexp(kRegexpNoMatch, flags_)));
 
   // No fancy stuff worked.  Ordinary literal.
   if (MaybeConcatString(r, flags_))
     return true;
 
-  Regexp* re = new Regexp(kRegexpLiteral, flags_);
+  internal::RegexpRef re(new Regexp(kRegexpLiteral, flags_));
   re->rune_ = r;
-  return PushRegexp(re);
+  return PushRegexp(std::move(re));
 }
 
 // Pushes a ^ onto the stack.
@@ -472,17 +471,17 @@ bool Regexp::ParseState::PushDot() {
   if ((flags_ & DotNL) && !(flags_ & NeverNL))
     return PushSimpleOp(kRegexpAnyChar);
   // Rewrite . into [^\n]
-  Regexp* re = new Regexp(kRegexpCharClass, flags_ & ~FoldCase);
+  internal::RegexpRef re(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
   re->ccb_ = new CharClassBuilder;
   re->ccb_->AddRange(0, '\n' - 1);
   re->ccb_->AddRange('\n' + 1, rune_max_);
-  return PushRegexp(re);
+  return PushRegexp(std::move(re));
 }
 
 // Pushes a regexp with the given op (and no args) onto the stack.
 bool Regexp::ParseState::PushSimpleOp(RegexpOp op) {
-  Regexp* re = new Regexp(op, flags_);
-  return PushRegexp(re);
+  internal::RegexpRef re(new Regexp(op, flags_));
+  return PushRegexp(std::move(re));
 }
 
 // Pushes a repeat operator regexp onto the stack.
@@ -515,12 +514,11 @@ bool Regexp::ParseState::PushRepeatOp(RegexpOp op, re2::StringView s,
     return true;
   }
 
-  Regexp* re = new Regexp(op, fl);
+  internal::RegexpRef re(new Regexp(op, fl));
   re->AllocSub(1);
-  re->down_ = stacktop_->down_;
-  re->sub()[0] = FinishRegexp(stacktop_);
+  re->sub()[0] = FinishRegexp(PopStack()).release();
   re->simple_ = re->ComputeSimple();
-  stacktop_ = re;
+  PushStack(std::move(re));
   return true;
 }
 
@@ -598,14 +596,13 @@ bool Regexp::ParseState::PushRepetition(int min, int max, re2::StringView s,
   Regexp::ParseFlags fl = flags_;
   if (nongreedy)
     fl = fl ^ NonGreedy;
-  Regexp* re = new Regexp(kRegexpRepeat, fl);
+  internal::RegexpRef re(new Regexp(kRegexpRepeat, fl));
   re->min_ = min;
   re->max_ = max;
   re->AllocSub(1);
-  re->down_ = stacktop_->down_;
-  re->sub()[0] = FinishRegexp(stacktop_);
+  re->sub()[0] = FinishRegexp(PopStack()).release();
   re->simple_ = re->ComputeSimple();
-  stacktop_ = re;
+  PushStack(std::move(re));
   if (min >= 2 || max >= 2) {
     RepetitionWalker w;
     if (w.Walk(stacktop_, maximum_repeat_count) == 0) {
@@ -625,18 +622,18 @@ bool Regexp::ParseState::IsMarker(RegexpOp op) {
 // Processes a left parenthesis in the input.
 // Pushes a marker onto the stack.
 bool Regexp::ParseState::DoLeftParen(re2::StringView name) {
-  Regexp* re = new Regexp(kLeftParen, flags_);
+  internal::RegexpRef re(new Regexp(kLeftParen, flags_));
   re->cap_ = ++ncap_;
   if (name.data() != NULL)
     re->name_ = new re2::String(name);
-  return PushRegexp(re);
+  return PushRegexp(std::move(re));
 }
 
 // Pushes a non-capturing marker onto the stack.
 bool Regexp::ParseState::DoLeftParenNoCapture() {
-  Regexp* re = new Regexp(kLeftParen, flags_);
+  internal::RegexpRef re(new Regexp(kLeftParen, flags_));
   re->cap_ = -1;
-  return PushRegexp(re);
+  return PushRegexp(std::move(re));
 }
 
 // Processes a vertical bar in the input.
@@ -664,8 +661,7 @@ bool Regexp::ParseState::DoVerticalBar() {
            r1->op() == kRegexpCharClass ||
            r1->op() == kRegexpAnyChar)) {
         // Discard r1.
-        stacktop_ = r2;
-        r1->Decref();
+        PopStack().reset();
         return true;
       }
       if (r1->op() == kRegexpAnyChar &&
@@ -673,17 +669,19 @@ bool Regexp::ParseState::DoVerticalBar() {
            r3->op() == kRegexpCharClass ||
            r3->op() == kRegexpAnyChar)) {
         // Rearrange the stack and discard r3.
-        r1->down_ = r3->down_;
-        r2->down_ = r1;
-        stacktop_ = r2;
-        r3->Decref();
+        auto current = PopStack();
+        auto bar = PopStack();
+        PopStack().reset();
+        PushStack(std::move(current));
+        PushStack(std::move(bar));
         return true;
       }
     }
     // Swap r1 below vertical bar (r2).
-    r1->down_ = r2->down_;
-    r2->down_ = r1;
-    stacktop_ = r2;
+    auto current = PopStack();
+    auto bar = PopStack();
+    PushStack(std::move(current));
+    PushStack(std::move(bar));
     return true;
   }
   return PushSimpleOp(kVerticalBar);
@@ -707,38 +705,28 @@ bool Regexp::ParseState::DoRightParen() {
     return false;
   }
 
-  // Pop off r1, r2.  Will Decref or reuse below.
-  stacktop_ = r2->down_;
+  auto expr = PopStack();
+  auto marker = PopStack();
+  flags_ = marker->parse_flags();
+  if (marker->cap_ <= 0) return PushRegexp(std::move(expr));
 
-  // Restore flags from when paren opened.
-  Regexp* re = r2;
-  flags_ = re->parse_flags();
-
-  // Rewrite LeftParen as capture if needed.
-  if (re->cap_ > 0) {
-    re->op_ = kRegexpCapture;
-    // re->cap_ is already set
-    re->AllocSub(1);
-    re->sub()[0] = FinishRegexp(r1);
-    re->simple_ = re->ComputeSimple();
-  } else {
-    re->Decref();
-    re = r1;
-  }
-  return PushRegexp(re);
+  marker->op_ = kRegexpCapture;
+  marker->AllocSub(1);
+  marker->sub()[0] = FinishRegexp(std::move(expr)).release();
+  marker->simple_ = marker->ComputeSimple();
+  return PushRegexp(std::move(marker));
 }
 
 // Processes the end of input, returning the final regexp.
-Regexp* Regexp::ParseState::DoFinish() {
+internal::RegexpRef Regexp::ParseState::DoFinish() {
   DoAlternation();
   Regexp* re = stacktop_;
   if (re != NULL && re->down_ != NULL) {
     status_->set_code(kRegexpMissingParen);
     status_->set_error_arg(whole_regexp_);
-    return NULL;
+    return {};
   }
-  stacktop_ = NULL;
-  return FinishRegexp(re);
+  return re ? FinishRegexp(PopStack()) : internal::RegexpRef{};
 }
 
 // Returns the leading regexp that re starts with.
@@ -1248,24 +1236,21 @@ void Regexp::ParseState::DoCollapse(RegexpOp op) {
 
   // Construct op (alternation or concatenation), flattening op of op.
   PODArray<Regexp*> subs(n);
-  next = NULL;
   int i = n;
-  for (sub = stacktop_; sub != NULL && !IsMarker(sub->op()); sub = next) {
-    next = sub->down_;
-    if (sub->op_ == op) {
-      Regexp** sub_subs = sub->sub();
-      for (int k = sub->nsub_ - 1; k >= 0; k--)
+  while (stacktop_ && !IsMarker(stacktop_->op())) {
+    auto child = PopStack();
+    if (child->op_ == op) {
+      Regexp** sub_subs = child->sub();
+      for (int k = child->nsub_ - 1; k >= 0; k--)
         subs[--i] = sub_subs[k]->Incref();
-      sub->Decref();
     } else {
-      subs[--i] = FinishRegexp(sub);
+      subs[--i] = FinishRegexp(std::move(child)).release();
     }
   }
 
-  Regexp* re = ConcatOrAlternate(op, subs.data(), n, flags_, true);
+  internal::RegexpRef re(ConcatOrAlternate(op, subs.data(), n, flags_, true));
   re->simple_ = re->ComputeSimple();
-  re->down_ = next;
-  stacktop_ = re;
+  PushStack(std::move(re));
 }
 
 // Finishes the current concatenation,
@@ -1274,8 +1259,7 @@ void Regexp::ParseState::DoConcatenation() {
   Regexp* r1 = stacktop_;
   if (r1 == NULL || IsMarker(r1->op())) {
     // empty concatenation is special case
-    Regexp* re = new Regexp(kRegexpEmptyMatch, flags_);
-    PushRegexp(re);
+    PushSimpleOp(kRegexpEmptyMatch);
   }
   DoCollapse(kRegexpConcat);
 }
@@ -1285,9 +1269,7 @@ void Regexp::ParseState::DoConcatenation() {
 void Regexp::ParseState::DoAlternation() {
   DoVerticalBar();
   // Now stack top is kVerticalBar.
-  Regexp* r1 = stacktop_;
-  stacktop_ = r1->down_;
-  r1->Decref();
+  PopStack().reset();
   DoCollapse(kRegexpAlternate);
 }
 
@@ -1342,8 +1324,7 @@ bool Regexp::ParseState::MaybeConcatString(int r, ParseFlags flags) {
     return true;
   }
 
-  stacktop_ = re2;
-  re1->Decref();
+  PopStack().reset();
   return false;
 }
 
@@ -1938,18 +1919,17 @@ bool Regexp::ParseState::ParseCCRange(re2::StringView* s, RuneRange* rr,
 
 // Parses a possibly-negated character class expression like [^abx-z[:digit:]].
 // Sets *s to span the remainder of the string.
-// Sets *out_re to the regexp for the class.
-bool Regexp::ParseState::ParseCharClass(re2::StringView* s, Regexp** out_re,
-                                        RegexpStatus* status) {
+internal::RegexpRef Regexp::ParseState::ParseCharClass(
+    re2::StringView* s, RegexpStatus* status) {
   re2::StringView whole_class = *s;
   if (s->empty() || (*s)[0] != '[') {
     // Caller checked this.
     status->set_code(kRegexpInternalError);
     status->set_error_arg(re2::StringView());
-    return false;
+    return {};
   }
   bool negated = false;
-  Regexp* re = new Regexp(kRegexpCharClass, flags_ & ~FoldCase);
+  internal::RegexpRef re(new Regexp(kRegexpCharClass, flags_ & ~FoldCase));
   re->ccb_ = new CharClassBuilder;
   s->remove_prefix(1);  // '['
   if (!s->empty() && (*s)[0] == '^') {
@@ -1972,13 +1952,11 @@ bool Regexp::ParseState::ParseCharClass(re2::StringView* s, Regexp** out_re,
       Rune r;
       int n = StringViewToRune(&r, &t, status);
       if (n < 0) {
-        re->Decref();
-        return false;
+        return {};
       }
       status->set_code(kRegexpBadCharRange);
       status->set_error_arg(re2::StringView(s->data(), 1+n));
-      re->Decref();
-      return false;
+      return {};
     }
     first = false;
 
@@ -1988,8 +1966,7 @@ bool Regexp::ParseState::ParseCharClass(re2::StringView* s, Regexp** out_re,
         case kParseOk:
           continue;
         case kParseError:
-          re->Decref();
-          return false;
+          return {};
         case kParseNothing:
           break;
       }
@@ -2003,8 +1980,7 @@ bool Regexp::ParseState::ParseCharClass(re2::StringView* s, Regexp** out_re,
         case kParseOk:
           continue;
         case kParseError:
-          re->Decref();
-          return false;
+          return {};
         case kParseNothing:
           break;
       }
@@ -2020,8 +1996,7 @@ bool Regexp::ParseState::ParseCharClass(re2::StringView* s, Regexp** out_re,
     // Otherwise assume single character or simple range.
     RuneRange rr;
     if (!ParseCCRange(s, &rr, whole_class, status)) {
-      re->Decref();
-      return false;
+      return {};
     }
     // AddRangeFlags is usually called in response to a class like
     // \p{Foo} or [[:foo:]]; for those, it filters \n out unless
@@ -2033,16 +2008,14 @@ bool Regexp::ParseState::ParseCharClass(re2::StringView* s, Regexp** out_re,
   if (s->empty()) {
     status->set_code(kRegexpMissingBracket);
     status->set_error_arg(whole_class);
-    re->Decref();
-    return false;
+    return {};
   }
   s->remove_prefix(1);  // ']'
 
   if (negated)
     re->ccb_->Negate();
 
-  *out_re = re;
-  return true;
+  return re;
 }
 
 // Returns whether name is a valid capture name.
@@ -2284,7 +2257,7 @@ Regexp* Regexp::Parse(re2::StringView s, ParseFlags global_flags,
       if (!ps.PushLiteral(r))
         return NULL;
     }
-    return ps.DoFinish();
+    return ps.DoFinish().release();
   }
 
   re2::StringView lastunary = re2::StringView();
@@ -2349,10 +2322,8 @@ Regexp* Regexp::Parse(re2::StringView s, ParseFlags global_flags,
         break;
 
       case '[': {  // Character class.
-        Regexp* re;
-        if (!ps.ParseCharClass(&t, &re, status))
-          return NULL;
-        if (!ps.PushRegexp(re))
+        auto re = ps.ParseCharClass(&t, status);
+        if (!re || !ps.PushRegexp(std::move(re)))
           return NULL;
         break;
       }
@@ -2481,28 +2452,26 @@ Regexp* Regexp::Parse(re2::StringView s, ParseFlags global_flags,
         }
 
         if (t.size() >= 2 && (t[1] == 'p' || t[1] == 'P')) {
-          Regexp* re = new Regexp(kRegexpCharClass, ps.flags() & ~FoldCase);
+          internal::RegexpRef re(new Regexp(kRegexpCharClass, ps.flags() & ~FoldCase));
           re->ccb_ = new CharClassBuilder;
           switch (ParseUnicodeGroup(&t, ps.flags(), re->ccb_, status)) {
             case kParseOk:
-              if (!ps.PushRegexp(re))
+              if (!ps.PushRegexp(std::move(re)))
                 return NULL;
               goto Break2;
             case kParseError:
-              re->Decref();
               return NULL;
             case kParseNothing:
-              re->Decref();
               break;
           }
         }
 
         const UGroup* g = MaybeParsePerlCCEscape(&t, ps.flags());
         if (g != NULL) {
-          Regexp* re = new Regexp(kRegexpCharClass, ps.flags() & ~FoldCase);
+          internal::RegexpRef re(new Regexp(kRegexpCharClass, ps.flags() & ~FoldCase));
           re->ccb_ = new CharClassBuilder;
           AddUGroup(re->ccb_, g, g->sign, ps.flags());
-          if (!ps.PushRegexp(re))
+          if (!ps.PushRegexp(std::move(re)))
             return NULL;
           break;
         }
@@ -2518,7 +2487,7 @@ Regexp* Regexp::Parse(re2::StringView s, ParseFlags global_flags,
   Break2:
     lastunary = isunary;
   }
-  return ps.DoFinish();
+  return ps.DoFinish().release();
 }
 
 }  // namespace re2
