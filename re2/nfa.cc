@@ -44,7 +44,6 @@ static const bool ExtraDebug = false;
 class NFA {
  public:
   NFA(Prog* prog);
-  ~NFA();
 
   // Searches for a matching string.
   //   * If anchored is true, only considers matches starting at offset.
@@ -66,9 +65,13 @@ class NFA {
       int ref;
       Thread* next;  // when on free list
     };
-    const char** capture;
+    internal::ArrayOwner<const char*> capture;
   };
 
+  // Blocks stay at fixed addresses while the vector of their owners grows.
+  struct ThreadBlock {
+    Thread slots[32];
+  };
   // State for explicit stack in AddToThreadq.
   struct AddState {
     int id;     // Inst to process
@@ -117,10 +120,10 @@ class NFA {
   const char* etext_;         // end of text (for endmatch_)
   Threadq q0_, q1_;           // pre-allocated for Search.
   PODArray<AddState> stack_;  // pre-allocated for AddToThreadq
-  re2::Vector<PODArray<Thread>> arena_;
+  re2::Vector<internal::Allocated<ThreadBlock>> arena_;
   size_t arena_used_ = 0;  // thread arena
   Thread* freelist_;          // thread freelist
-  const char** match_;        // best match so far
+  PODArray<const char*> match_;        // best match so far
   bool matched_;              // any match so far?
 
   NFA(const NFA&) = delete;
@@ -143,14 +146,7 @@ NFA::NFA(Prog* prog) {
                prog_->inst_count(kInstNop) + 1;  // + 1 for start inst
   stack_ = PODArray<AddState>(nstack);
   freelist_ = NULL;
-  match_ = NULL;
   matched_ = false;
-}
-
-NFA::~NFA() {
-  delete[] match_;
-  for (size_t i = 0; i < arena_used_; ++i)
-    delete[] arena_[i / 32][i % 32].capture;
 }
 
 NFA::Thread* NFA::AllocThread() {
@@ -162,11 +158,13 @@ NFA::Thread* NFA::AllocThread() {
     // the caller will immediately overwrite it.
     return t;
   }
-  if (arena_used_ % 32 == 0) arena_.emplace_back(32);
-  t = &arena_[arena_used_ / 32][arena_used_ % 32];
+  if (arena_used_ % 32 == 0) {
+    arena_.push_back(internal::AllocateOwned<ThreadBlock>());
+  }
+  t = &arena_[arena_used_ / 32]->slots[arena_used_ % 32];
   ++arena_used_;
   t->ref = 1;
-  t->capture = new const char*[ncapture_];
+  t->capture.reset(new const char*[ncapture_]);
   return t;
 }
 
@@ -223,7 +221,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, re2::StringView context,
       continue;
     if (q->has_index(id)) {
       if (ExtraDebug)
-        re2::internal::FPrintF(stderr, "  [%d%s]\n", id, FormatCapture(t0->capture));
+        re2::internal::FPrintF(stderr, "  [%d%s]\n", id, FormatCapture(t0->capture.get()));
       continue;
     }
 
@@ -271,8 +269,8 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, re2::StringView context,
 
         // Record capture.
         t = AllocThread();
-        CopyCapture(t->capture, t0->capture);
-        t->capture[j] = p;
+        CopyCapture(t->capture.get(), t0->capture.get());
+        t->capture.get()[j] = p;
         t0 = t;
       }
       a = {ip->out(), NULL};
@@ -286,7 +284,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, re2::StringView context,
       t = Incref(t0);
       *tp = t;
       if (ExtraDebug)
-        re2::internal::FPrintF(stderr, " + %d%s\n", id, FormatCapture(t0->capture));
+        re2::internal::FPrintF(stderr, " + %d%s\n", id, FormatCapture(t0->capture.get()));
 
       if (ip->hint() == 0)
         break;
@@ -298,7 +296,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, re2::StringView context,
       t = Incref(t0);
       *tp = t;
       if (ExtraDebug)
-        re2::internal::FPrintF(stderr, " ! %d%s\n", id, FormatCapture(t0->capture));
+        re2::internal::FPrintF(stderr, " ! %d%s\n", id, FormatCapture(t0->capture.get()));
 
     Next:
       if (ip->last())
@@ -337,7 +335,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, re2::StringView context,
 
     if (longest_) {
       // Can skip any threads started after our current best match.
-      if (matched_ && match_[0] < t->capture[0]) {
+      if (matched_ && match_[0] < t->capture.get()[0]) {
         Decref(t);
         continue;
       }
@@ -361,7 +359,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, re2::StringView context,
           break;
         // The match is ours if we want it.
         if (ip->greedy(prog_) || longest_) {
-          CopyCapture(match_, t->capture);
+          CopyCapture(match_.data(), t->capture.get());
           matched_ = true;
 
           Decref(t);
@@ -381,7 +379,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, re2::StringView context,
         // by storing p instead of p-1. (What would the latter even mean?!)
         // This complements the special case in NFA::Search().
         if (p == NULL) {
-          CopyCapture(match_, t->capture);
+          CopyCapture(match_.data(), t->capture.get());
           match_[1] = p;
           matched_ = true;
           break;
@@ -394,16 +392,16 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, re2::StringView context,
           // Leftmost-longest mode: save this match only if
           // it is either farther to the left or at the same
           // point but longer than an existing match.
-          if (!matched_ || t->capture[0] < match_[0] ||
-              (t->capture[0] == match_[0] && p-1 > match_[1])) {
-            CopyCapture(match_, t->capture);
+          if (!matched_ || t->capture.get()[0] < match_[0] ||
+              (t->capture.get()[0] == match_[0] && p-1 > match_[1])) {
+            CopyCapture(match_.data(), t->capture.get());
             match_[1] = p-1;
             matched_ = true;
           }
         } else {
           // Leftmost-biased mode: this match is by definition
           // better than what we've already found (see next line).
-          CopyCapture(match_, t->capture);
+          CopyCapture(match_.data(), t->capture.get());
           match_[1] = p-1;
           matched_ = true;
 
@@ -484,8 +482,8 @@ bool NFA::Search(re2::StringView text, re2::StringView context,
     ncapture_ = 2;
   }
 
-  match_ = new const char*[ncapture_];
-  memset(match_, 0, ncapture_*sizeof match_[0]);
+  match_ = PODArray<const char*>(ncapture_);
+  memset(match_.data(), 0, ncapture_*sizeof match_[0]);
   matched_ = false;
 
   // For debugging prints.
@@ -519,7 +517,7 @@ bool NFA::Search(re2::StringView text, re2::StringView context,
         Thread* t = i->value();
         if (t == NULL)
           continue;
-        re2::internal::FPrintF(stderr, " %d%s", i->index(), FormatCapture(t->capture));
+        re2::internal::FPrintF(stderr, " %d%s", i->index(), FormatCapture(t->capture.get()));
       }
       re2::internal::FPrintF(stderr, "\n");
     }
@@ -580,8 +578,8 @@ bool NFA::Search(re2::StringView text, re2::StringView context,
       }
 
       Thread* t = AllocThread();
-      CopyCapture(t->capture, match_);
-      t->capture[0] = p;
+      CopyCapture(t->capture.get(), match_.data());
+      t->capture.get()[0] = p;
       AddToThreadq(runq, start_, p < etext_ ? p[0] & 0xFF : -1, context, p,
                    t);
       Decref(t);

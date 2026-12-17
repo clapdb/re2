@@ -119,7 +119,7 @@ class Compiler : public Regexp::Walker<Frag> {
   Frag PostVisit(Regexp* re, Frag parent_arg, Frag pre_arg, Frag* child_args,
                  int nchild_args);
   Frag ShortVisit(Regexp* re, Frag parent_arg);
-  Frag Copy(Frag arg);
+  Frag Copy(const Frag& arg);
 
   // Given fragment a, returns a+ or a+?; a* or a*?; a? or a??
   Frag Plus(Frag a, bool nongreedy);
@@ -200,7 +200,7 @@ class Compiler : public Regexp::Walker<Frag> {
   Frag DotStar();
 
  private:
-  Prog* prog_;         // Program being built.
+  internal::UniquePtr<Prog> prog_;  // Program being built.
   bool failed_;        // Did we give up compiling?
   Encoding encoding_;  // Input encoding
   bool reversed_;      // Should program run backward over text?
@@ -221,7 +221,7 @@ class Compiler : public Regexp::Walker<Frag> {
 };
 
 Compiler::Compiler() {
-  prog_ = new Prog();
+  prog_.reset(new Prog());
   failed_ = false;
   encoding_ = kEncodingUTF8;
   reversed_ = false;
@@ -233,9 +233,7 @@ Compiler::Compiler() {
   max_ninst_ = 0;  // Caller must change
 }
 
-Compiler::~Compiler() {
-  delete prog_;
-}
+Compiler::~Compiler() = default;
 
 int Compiler::AllocInst(int n) {
   if (failed_ || ninst_ + n > max_ninst_) {
@@ -787,7 +785,7 @@ void Compiler::AddRuneRangeUTF8(Rune lo, Rune hi, bool foldcase) {
 }
 
 // Should not be called.
-Frag Compiler::Copy(Frag arg) {
+Frag Compiler::Copy(const Frag& arg) {
   // We're using WalkExponential; there should be no copying.
   failed_ = true;
   RE2_LOG(DFATAL) << "Compiler::Copy called!";
@@ -982,45 +980,41 @@ Frag Compiler::PostVisit(Regexp* re, Frag, Frag, Frag* child_frags,
 // Is this regexp required to start at the beginning of the text?
 // Only approximate; can return false for complicated regexps like (\Aa|\Ab),
 // but handles (\A(a|b)).  Could use the Walker to write a more exact one.
-static bool IsAnchorStart(Regexp** pre, int depth) {
-  Regexp* re = *pre;
-  Regexp* sub;
+static bool IsAnchorStart(internal::RegexpRef& re, int depth) {
+  internal::RegexpRef sub;
   // The depth limit makes sure that we don't overflow
   // the stack on a deeply nested regexp.  As the comment
   // above says, IsAnchorStart is conservative, so returning
   // a false negative is okay.  The exact limit is somewhat arbitrary.
-  if (re == NULL || depth >= 4)
+  if (!re || depth >= 4)
     return false;
   switch (re->op()) {
     default:
       break;
     case kRegexpConcat:
       if (re->nsub() > 0) {
-        sub = re->sub()[0]->Incref();
-        if (IsAnchorStart(&sub, depth+1)) {
+        sub = internal::RegexpRef::Retain(re->sub()[0]);
+        if (IsAnchorStart(sub, depth + 1)) {
           PODArray<Regexp*> subcopy(re->nsub());
-          subcopy[0] = sub;  // already have reference
+          subcopy[0] = sub.release();
           for (int i = 1; i < re->nsub(); i++)
-            subcopy[i] = re->sub()[i]->Incref();
-          *pre = Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags());
-          re->Decref();
+            subcopy[i] = internal::RegexpRef::Retain(re->sub()[i]).release();
+          re = internal::RegexpRef::Adopt(
+              Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags()));
           return true;
         }
-        sub->Decref();
       }
       break;
     case kRegexpCapture:
-      sub = re->sub()[0]->Incref();
-      if (IsAnchorStart(&sub, depth+1)) {
-        *pre = Regexp::Capture(sub, re->parse_flags(), re->cap());
-        re->Decref();
+      sub = internal::RegexpRef::Retain(re->sub()[0]);
+      if (IsAnchorStart(sub, depth + 1)) {
+        re = internal::RegexpRef::Adopt(
+            Regexp::Capture(sub.release(), re->parse_flags(), re->cap()));
         return true;
       }
-      sub->Decref();
       break;
     case kRegexpBeginText:
-      *pre = Regexp::LiteralString(NULL, 0, re->parse_flags());
-      re->Decref();
+      re = internal::RegexpRef::Adopt(Regexp::LiteralString(NULL, 0, re->parse_flags()));
       return true;
   }
   return false;
@@ -1029,45 +1023,41 @@ static bool IsAnchorStart(Regexp** pre, int depth) {
 // Is this regexp required to start at the end of the text?
 // Only approximate; can return false for complicated regexps like (a\z|b\z),
 // but handles ((a|b)\z).  Could use the Walker to write a more exact one.
-static bool IsAnchorEnd(Regexp** pre, int depth) {
-  Regexp* re = *pre;
-  Regexp* sub;
+static bool IsAnchorEnd(internal::RegexpRef& re, int depth) {
+  internal::RegexpRef sub;
   // The depth limit makes sure that we don't overflow
   // the stack on a deeply nested regexp.  As the comment
   // above says, IsAnchorEnd is conservative, so returning
   // a false negative is okay.  The exact limit is somewhat arbitrary.
-  if (re == NULL || depth >= 4)
+  if (!re || depth >= 4)
     return false;
   switch (re->op()) {
     default:
       break;
     case kRegexpConcat:
       if (re->nsub() > 0) {
-        sub = re->sub()[re->nsub() - 1]->Incref();
-        if (IsAnchorEnd(&sub, depth+1)) {
+        sub = internal::RegexpRef::Retain(re->sub()[re->nsub() - 1]);
+        if (IsAnchorEnd(sub, depth + 1)) {
           PODArray<Regexp*> subcopy(re->nsub());
-          subcopy[re->nsub() - 1] = sub;  // already have reference
+          subcopy[re->nsub() - 1] = sub.release();
           for (int i = 0; i < re->nsub() - 1; i++)
-            subcopy[i] = re->sub()[i]->Incref();
-          *pre = Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags());
-          re->Decref();
+            subcopy[i] = internal::RegexpRef::Retain(re->sub()[i]).release();
+          re = internal::RegexpRef::Adopt(
+              Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags()));
           return true;
         }
-        sub->Decref();
       }
       break;
     case kRegexpCapture:
-      sub = re->sub()[0]->Incref();
-      if (IsAnchorEnd(&sub, depth+1)) {
-        *pre = Regexp::Capture(sub, re->parse_flags(), re->cap());
-        re->Decref();
+      sub = internal::RegexpRef::Retain(re->sub()[0]);
+      if (IsAnchorEnd(sub, depth + 1)) {
+        re = internal::RegexpRef::Adopt(
+            Regexp::Capture(sub.release(), re->parse_flags(), re->cap()));
         return true;
       }
-      sub->Decref();
       break;
     case kRegexpEndText:
-      *pre = Regexp::LiteralString(NULL, 0, re->parse_flags());
-      re->Decref();
+      re = internal::RegexpRef::Adopt(Regexp::LiteralString(NULL, 0, re->parse_flags()));
       return true;
   }
   return false;
@@ -1115,18 +1105,18 @@ Prog* Compiler::Compile(Regexp* re, bool reversed, int64_t max_mem) {
 
   // Simplify to remove things like counted repetitions
   // and character classes like \d.
-  Regexp* sre = re->Simplify();
-  if (sre == NULL)
+  auto sre = internal::RegexpRef::Adopt(re->Simplify());
+  if (!sre)
     return NULL;
 
   // Record whether prog is anchored, removing the anchors.
   // (They get in the way of other optimizations.)
-  bool is_anchor_start = IsAnchorStart(&sre, 0);
-  bool is_anchor_end = IsAnchorEnd(&sre, 0);
+  bool is_anchor_start = IsAnchorStart(sre, 0);
+  bool is_anchor_end = IsAnchorEnd(sre, 0);
 
   // Generate fragment for entire regexp.
-  Frag all = c.WalkExponential(sre, Frag(), 2*c.max_ninst_);
-  sre->Decref();
+  Frag all = c.WalkExponential(sre.get(), Frag(), 2*c.max_ninst_);
+  sre.reset();
   if (c.failed_)
     return NULL;
 
@@ -1193,9 +1183,7 @@ Prog* Compiler::Finish(Regexp* re) {
     prog_->set_dfa_mem(m);
   }
 
-  Prog* p = prog_;
-  prog_ = NULL;
-  return p;
+  return prog_.release();
 }
 
 // Converts Regexp to Prog.
@@ -1216,12 +1204,12 @@ Prog* Compiler::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {
   Compiler c;
   c.Setup(re->parse_flags(), max_mem, anchor);
 
-  Regexp* sre = re->Simplify();
-  if (sre == NULL)
+  auto sre = internal::RegexpRef::Adopt(re->Simplify());
+  if (!sre)
     return NULL;
 
-  Frag all = c.WalkExponential(sre, Frag(), 2*c.max_ninst_);
-  sre->Decref();
+  Frag all = c.WalkExponential(sre.get(), Frag(), 2*c.max_ninst_);
+  sre.reset();
   if (c.failed_)
     return NULL;
 
@@ -1236,8 +1224,8 @@ Prog* Compiler::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {
   c.prog_->set_start(all.begin);
   c.prog_->set_start_unanchored(all.begin);
 
-  Prog* prog = c.Finish(re);
-  if (prog == NULL)
+  internal::UniquePtr<Prog> prog(c.Finish(re));
+  if (!prog)
     return NULL;
 
   // Make sure DFA has enough memory to operate,
@@ -1246,12 +1234,8 @@ Prog* Compiler::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {
   re2::StringView sp = "hello, world";
   prog->SearchDFA(sp, sp, Prog::kAnchored, Prog::kManyMatch,
                   NULL, &dfa_failed, NULL);
-  if (dfa_failed) {
-    delete prog;
-    return NULL;
-  }
-
-  return prog;
+  if (dfa_failed) return NULL;
+  return prog.release();
 }
 
 Prog* Prog::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {

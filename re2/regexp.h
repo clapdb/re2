@@ -94,6 +94,10 @@
 #include "util/utf.h"
 
 namespace re2 {
+namespace internal {
+class RegexpRef;
+}  // namespace internal
+
 
 // Keep in sync with string list kOpcodeNames[] in testing/dump.cc
 enum RegexpOp {
@@ -436,7 +440,7 @@ class Regexp {
   re2::String Dump();
 
   // Helper traversal class, defined fully in walker-inl.h.
-  template<typename T> class Walker;
+  template<typename T, typename Result = T> class Walker;
 
   // Compile to Prog.  See prog.h
   // Reverse prog expects to be run over text backward.
@@ -525,7 +529,7 @@ class Regexp {
 
   // Removes LeadingRegexp(re) from re and returns the remainder.
   // Might edit re in place.
-  static Regexp* RemoveLeadingRegexp(Regexp* re);
+  static internal::RegexpRef RemoveLeadingRegexp(internal::RegexpRef re);
 
   // Simplifies an alternation of literal strings by factoring out
   // common prefixes.

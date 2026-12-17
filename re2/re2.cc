@@ -208,13 +208,9 @@ void RE2::Init(re2::StringView pattern, const Options& options) {
     (void) new (empty_storage) EmptyStorage;
   });
 
-  pattern_ = pattern.size() <= re2::String().max_size()
-                 ? new re2::String(pattern) : new re2::String;
+  pattern_.reset(pattern.size() <= re2::String().max_size()
+                 ? new re2::String(pattern) : new re2::String);
   options_.Copy(options);
-  entire_regexp_ = NULL;
-  suffix_regexp_ = NULL;
-  error_ = empty_string();
-  error_arg_ = empty_string();
 
   num_captures_ = -1;
   error_code_ = NoError;
@@ -223,31 +219,26 @@ void RE2::Init(re2::StringView pattern, const Options& options) {
   prefix_foldcase_ = false;
   prefix_.clear();
   prefix_view_ = re2::StringView();
-  prog_ = NULL;
-
-  rprog_ = NULL;
-  named_groups_ = NULL;
-  group_names_ = NULL;
 
   if (pattern.size() > pattern_->max_size()) {
-    error_ = new re2::String("pattern exceeds SmallString's size limit");
+    error_.reset(new re2::String("pattern exceeds SmallString's size limit"));
     error_code_ = ErrorPatternTooLarge;
     return;
   }
 
   RegexpStatus status;
-  entire_regexp_ = Regexp::Parse(
+  entire_regexp_ = internal::RegexpRef::Adopt(Regexp::Parse(
     *pattern_,
     static_cast<Regexp::ParseFlags>(options_.ParseFlags()),
-    &status);
-  if (entire_regexp_ == NULL) {
+    &status));
+  if (!entire_regexp_) {
     if (options_.log_errors()) {
       RE2_LOG(ERROR) << "Error parsing '" << trunc(*pattern_) << "': "
                       << status.Text();
     }
-    error_ = new re2::String(status.Text());
+    error_.reset(new re2::String(status.Text()));
     error_code_ = RegexpErrorToRE2(status.code());
-    error_arg_ = new re2::String(status.error_arg());
+    error_arg_.reset(new re2::String(status.error_arg()));
     return;
   }
 
@@ -255,10 +246,10 @@ void RE2::Init(re2::StringView pattern, const Options& options) {
   re2::Regexp* suffix;
   if (entire_regexp_->RequiredPrefix(&prefix_, &foldcase, &suffix)) {
     prefix_foldcase_ = foldcase;
-    suffix_regexp_ = suffix;
+    suffix_regexp_ = internal::RegexpRef::Adopt(suffix);
   }
   else {
-    suffix_regexp_ = entire_regexp_->Incref();
+    suffix_regexp_ = internal::RegexpRef::Retain(entire_regexp_.get());
   }
 
   prefix_view_ = re2::StringView(prefix_);
@@ -266,11 +257,11 @@ void RE2::Init(re2::StringView pattern, const Options& options) {
   // Two thirds of the memory goes to the forward Prog,
   // one third to the reverse prog, because the forward
   // Prog has two DFAs but the reverse prog has one.
-  prog_ = suffix_regexp_->CompileToProg(options_.max_mem()*2/3);
-  if (prog_ == NULL) {
+  prog_.reset(suffix_regexp_->CompileToProg(options_.max_mem()*2/3));
+  if (!prog_) {
     if (options_.log_errors())
       RE2_LOG(ERROR) << "Error compiling '" << trunc(*pattern_) << "'";
-    error_ = new re2::String("pattern too large - compile failed");
+    error_.reset(new re2::String("pattern too large - compile failed"));
     error_code_ = RE2::ErrorPatternTooLarge;
     return;
   }
@@ -291,9 +282,9 @@ void RE2::Init(re2::StringView pattern, const Options& options) {
 // Returns rprog_, computing it if needed.
 re2::Prog* RE2::ReverseProg() const {
   re2::internal::call_once(rprog_once_, [](const RE2* re) {
-    re->rprog_ =
-        re->suffix_regexp_->CompileToReverseProg(re->options_.max_mem() / 3);
-    if (re->rprog_ == NULL) {
+    re->rprog_.reset(
+        re->suffix_regexp_->CompileToReverseProg(re->options_.max_mem() / 3));
+    if (!re->rprog_) {
       if (re->options_.log_errors())
         RE2_LOG(ERROR) << "Error reverse compiling '" << trunc(*re->pattern_)
                         << "'";
@@ -304,35 +295,28 @@ re2::Prog* RE2::ReverseProg() const {
       // it should continue to return that no matter what ReverseProg() does.
     }
   }, this);
-  return rprog_;
+  return rprog_.get();
 }
 
-RE2::~RE2() {
-  if (group_names_ != empty_group_names())
-    delete group_names_;
-  if (named_groups_ != empty_named_groups())
-    delete named_groups_;
-  delete rprog_;
-  delete prog_;
-  if (error_arg_ != empty_string())
-    delete error_arg_;
-  if (error_ != empty_string())
-    delete error_;
-  if (suffix_regexp_)
-    suffix_regexp_->Decref();
-  if (entire_regexp_)
-    entire_regexp_->Decref();
-  delete pattern_;
+RE2::~RE2() = default;
+
+// Empty values live in process storage and are never owned by an RE2.
+const re2::String& RE2::error() const {
+  return error_ ? *error_ : *empty_string();
+}
+
+const re2::String& RE2::error_arg() const {
+  return error_arg_ ? *error_arg_ : *empty_string();
 }
 
 int RE2::ProgramSize() const {
-  if (prog_ == NULL)
+  if (!prog_)
     return -1;
   return prog_->size();
 }
 
 int RE2::ReverseProgramSize() const {
-  if (prog_ == NULL)
+  if (!prog_)
     return -1;
   Prog* prog = ReverseProg();
   if (prog == NULL)
@@ -382,13 +366,13 @@ static int Fanout(Prog* prog, re2::Vector<int>* histogram) {
 }
 
 int RE2::ProgramFanout(re2::Vector<int>* histogram) const {
-  if (prog_ == NULL)
+  if (!prog_)
     return -1;
-  return Fanout(prog_, histogram);
+  return Fanout(prog_.get(), histogram);
 }
 
 int RE2::ReverseProgramFanout(re2::Vector<int>* histogram) const {
-  if (prog_ == NULL)
+  if (!prog_)
     return -1;
   Prog* prog = ReverseProg();
   if (prog == NULL)
@@ -399,23 +383,19 @@ int RE2::ReverseProgramFanout(re2::Vector<int>* histogram) const {
 // Returns named_groups_, computing it if needed.
 const re2::Map<re2::String, int>& RE2::NamedCapturingGroups() const {
   re2::internal::call_once(named_groups_once_, [](const RE2* re) {
-    if (re->suffix_regexp_ != NULL)
-      re->named_groups_ = re->suffix_regexp_->NamedCaptures();
-    if (re->named_groups_ == NULL)
-      re->named_groups_ = empty_named_groups();
+    if (re->suffix_regexp_)
+      re->named_groups_.reset(re->suffix_regexp_->NamedCaptures());
   }, this);
-  return *named_groups_;
+  return named_groups_ ? *named_groups_ : *empty_named_groups();
 }
 
 // Returns group_names_, computing it if needed.
 const re2::Map<int, re2::String>& RE2::CapturingGroupNames() const {
   re2::internal::call_once(group_names_once_, [](const RE2* re) {
-    if (re->suffix_regexp_ != NULL)
-      re->group_names_ = re->suffix_regexp_->CaptureNames();
-    if (re->group_names_ == NULL)
-      re->group_names_ = empty_group_names();
+    if (re->suffix_regexp_)
+      re->group_names_.reset(re->suffix_regexp_->CaptureNames());
   }, this);
-  return *group_names_;
+  return group_names_ ? *group_names_ : *empty_group_names();
 }
 
 /***** Convenience interfaces *****/
@@ -603,7 +583,7 @@ re2::String RE2::QuoteMeta(re2::StringView unquoted) {
 
 bool RE2::PossibleMatchRange(re2::String* min, re2::String* max,
                              int maxlen) const {
-  if (prog_ == NULL)
+  if (!prog_)
     return false;
 
   int n = static_cast<int>(prefix_.size());
@@ -670,7 +650,7 @@ bool RE2::Match(re2::StringView text,
                 int nsubmatch) const {
   if (!ok()) {
     if (options_.log_errors())
-      RE2_LOG(ERROR) << "Invalid RE2: " << *error_;
+      RE2_LOG(ERROR) << "Invalid RE2: " << error();
     return false;
   }
 
@@ -944,7 +924,7 @@ bool RE2::DoMatch(re2::StringView text,
                   int n) const {
   if (!ok()) {
     if (options_.log_errors())
-      RE2_LOG(ERROR) << "Invalid RE2: " << *error_;
+      RE2_LOG(ERROR) << "Invalid RE2: " << error();
     return false;
   }
 

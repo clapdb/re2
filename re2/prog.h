@@ -427,7 +427,9 @@ class Prog {
   friend class Compiler;
 
   DFA* GetDFA(MatchKind kind);
-  void DeleteDFA(DFA* dfa);
+  struct DeleteDFA {
+    void operator()(DFA* dfa) const noexcept;
+  };
 
   bool anchor_start_;       // regexp has explicit start anchor
   bool anchor_end_;         // regexp has explicit end anchor
@@ -441,14 +443,10 @@ class Prog {
   int bytemap_range_;       // bytemap_[x] < bytemap_range_
 
   bool prefix_foldcase_;    // whether prefix is case-insensitive
+  char prefix_front_;       // first byte of prefix
+  char prefix_back_;        // last byte of prefix
   size_t prefix_size_;      // size of prefix (0 if no prefix)
-  union {
-    uint64_t* prefix_dfa_;  // "Shift DFA" for prefix
-    struct {
-      int prefix_front_;    // first byte of prefix
-      int prefix_back_;     // last byte of prefix
-    };
-  };
+  internal::ArrayOwner<uint64_t> prefix_dfa_;  // Shift DFA for folded prefixes
 
   int list_count_;                  // count of lists (see above)
   int inst_count_[kNumInst];        // count of instructions by opcode
@@ -460,8 +458,8 @@ class Prog {
   PODArray<uint8_t> onepass_nodes_;  // data for OnePass nodes
 
   int64_t dfa_mem_;         // Maximum memory for DFAs.
-  DFA* dfa_first_;          // DFA cached for kFirstMatch/kManyMatch
-  DFA* dfa_longest_;        // DFA cached for kLongestMatch/kFullMatch
+  internal::UniquePtr<DFA, DeleteDFA> dfa_first_;    // First or many
+  internal::UniquePtr<DFA, DeleteDFA> dfa_longest_;  // Longest or full
 
   uint8_t bytemap_[256];    // map from input bytes to byte classes
 

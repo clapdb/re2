@@ -38,19 +38,15 @@ class Prefilter {
   int unique_id() const { return unique_id_; }
 
   // The children of the Prefilter node.
-  re2::Vector<Prefilter*>* subs() {
+  using Owner = internal::Allocated<Prefilter>;
+  using Children = re2::Vector<Owner>;
+  Children* subs() {
     RE2_DCHECK(op_ == AND || op_ == OR);
-    return subs_;
+    return subs_.get();
   }
 
-  // Set the children vector. Prefilter takes ownership of subs and
-  // subs_ will be deleted when Prefilter is deleted.
-  void set_subs(re2::Vector<Prefilter*>* subs) { subs_ = subs; }
-
-  // Given a RE2, return a Prefilter. The caller takes ownership of
-  // the Prefilter and should deallocate it. Returns NULL if Prefilter
-  // cannot be formed.
-  static Prefilter* FromRE2(const RE2* re2);
+  // Returns an empty owner if no prefilter can be formed.
+  static Owner FromRE2(const RE2* re2);
 
   // Returns a readable debug string of the prefilter.
   re2::String DebugString() const;
@@ -104,31 +100,18 @@ class Prefilter {
   };
 
   class Info;
+  using InfoOwner = internal::Allocated<Info>;
 
   using SSet = re2::OrderedSet<re2::String, LengthThenLex>;
   using SSIter = SSet::iterator;
   using ConstSSIter = SSet::const_iterator;
 
-  // Combines two prefilters together to create an AND. The passed
-  // Prefilters will be part of the returned Prefilter or deleted.
-  static Prefilter* And(Prefilter* a, Prefilter* b);
-
-  // Combines two prefilters together to create an OR. The passed
-  // Prefilters will be part of the returned Prefilter or deleted.
-  static Prefilter* Or(Prefilter* a, Prefilter* b);
-
-  // Generalized And/Or
-  static Prefilter* AndOr(Op op, Prefilter* a, Prefilter* b);
-
-  static Prefilter* FromRegexp(Regexp* a);
-
-  static Prefilter* FromString(const re2::String& str);
-
-  static Prefilter* OrStrings(SSet* ss);
-
-  static Info* BuildInfo(Regexp* re);
-
-  Prefilter* Simplify();
+  static Owner AndOr(Op op, Owner left, Owner right);
+  static Owner FromRegexp(Regexp* re);
+  static Owner FromString(const re2::String& str);
+  static Owner OrStrings(SSet* ss);
+  static InfoOwner BuildInfo(Regexp* re);
+  static Owner Simplify(Owner root);
 
   // Removes redundant strings from the set. A string is redundant if
   // any of the other strings appear as a substring. The empty string
@@ -143,7 +126,7 @@ class Prefilter {
   Op op_;
 
   // Sub-matches for AND or OR Prefilter.
-  re2::Vector<Prefilter*>* subs_;
+  internal::Allocated<Children> subs_;
 
   // Actual string to match in leaf node.
   re2::String atom_;

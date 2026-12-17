@@ -8,6 +8,7 @@
 
 #include "re2/testing/support.h"
 #include "gtest/gtest.h"
+#include "re2/re2.h"
 #include "re2/regexp.h"
 
 namespace re2 {
@@ -283,6 +284,28 @@ TEST(TestSimplify, SimpleRegexps) {
     re->Decref();
     sre->Decref();
   }
+}
+
+TEST(TestSimplify, SharedSubexpressionOutlivesOriginal) {
+  RegexpStatus status;
+  const auto flags = Regexp::LikePerl;
+  auto child = internal::RegexpRef::Adopt(Regexp::Parse("(ab){2}", flags, &status));
+  ASSERT_TRUE(child);
+  // Walk visits the first child and uses Copy for the second occurrence.
+  Regexp* parts[] = {child->Incref(), child->Incref()};
+  auto original = internal::RegexpRef::Adopt(Regexp::Concat(parts, 2, flags));
+  ASSERT_EQ(original->sub()[0], original->sub()[1]);
+
+  auto rewritten = internal::RegexpRef::Adopt(original->Simplify());
+  ASSERT_TRUE(rewritten);
+  original.reset();
+  child.reset();
+  RE2 matcher(rewritten->ToString());
+  rewritten.reset();
+
+  ASSERT_TRUE(matcher.ok());
+  EXPECT_TRUE(RE2::FullMatch("abababab", matcher));
+  EXPECT_FALSE(RE2::FullMatch("ababab", matcher));
 }
 
 }  // namespace re2

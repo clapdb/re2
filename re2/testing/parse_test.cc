@@ -10,6 +10,7 @@
 
 #include "re2/testing/support.h"
 #include "gtest/gtest.h"
+#include "re2/re2.h"
 #include "re2/regexp.h"
 
 namespace re2 {
@@ -554,6 +555,30 @@ TEST(NamedCaptures, ErrorArgs) {
   EXPECT_TRUE(re == NULL);
   EXPECT_EQ(status.code(), kRegexpBadNamedCapture);
   EXPECT_EQ(status.error_arg(), "(?<space bar>");
+}
+
+TEST(NamedCaptures, ParseFailureWithPendingStack) {
+  RegexpStatus status;
+  const auto flags = Regexp::LikePerl;
+  {
+    auto re = internal::RegexpRef::Adopt(Regexp::Parse(
+        "prefix(?P<outer>alpha|(?P<inner>[a-z]", flags, &status));
+    EXPECT_FALSE(re);
+    EXPECT_EQ(kRegexpMissingParen, status.code());
+  }
+  {
+    auto re = internal::RegexpRef::Adopt(Regexp::Parse(
+        "prefix(?P<outer>alpha|(?P<inner>[a-z", flags, &status));
+    EXPECT_FALSE(re);
+    EXPECT_EQ(kRegexpMissingBracket, status.code());
+  }
+  RE2 matcher("prefix(?P<outer>alpha|(?P<inner>[a-z]))");
+  ASSERT_TRUE(matcher.ok());
+  ASSERT_EQ(2, matcher.NamedCapturingGroups().size());
+  re2::String outer, inner;
+  EXPECT_TRUE(RE2::FullMatch("prefixz", matcher, &outer, &inner));
+  EXPECT_EQ("z", outer);
+  EXPECT_EQ("z", inner);
 }
 
 // Test that look-around error args are correct.
