@@ -119,7 +119,7 @@ class Compiler : public Regexp::Walker<Frag> {
   Frag PostVisit(Regexp* re, Frag parent_arg, Frag pre_arg, Frag* child_args,
                  int nchild_args);
   Frag ShortVisit(Regexp* re, Frag parent_arg);
-  Frag Copy(Frag arg);
+  Frag Copy(const Frag& arg);
 
   // Given fragment a, returns a+ or a+?; a* or a*?; a? or a??
   Frag Plus(Frag a, bool nongreedy);
@@ -785,7 +785,7 @@ void Compiler::AddRuneRangeUTF8(Rune lo, Rune hi, bool foldcase) {
 }
 
 // Should not be called.
-Frag Compiler::Copy(Frag arg) {
+Frag Compiler::Copy(const Frag& arg) {
   // We're using WalkExponential; there should be no copying.
   failed_ = true;
   RE2_LOG(DFATAL) << "Compiler::Copy called!";

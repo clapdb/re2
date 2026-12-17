@@ -382,20 +382,14 @@ Prefilter::InfoOwner Prefilter::Info::CClass(CharClass* cc, bool latin1) {
   return a;
 }
 
-class Prefilter::Info::Walker : public Regexp::Walker<Prefilter::Info*> {
+class Prefilter::Info::Walker : public Regexp::Walker<bool, Prefilter::InfoOwner> {
  public:
   Walker(bool latin1) : latin1_(latin1) {}
 
-  virtual Info* PostVisit(
-      Regexp* re, Info* parent_arg,
-      Info* pre_arg,
-      Info** child_args, int nchild_args);
+  InfoOwner PostVisit(Regexp* re, bool, bool, InfoOwner* children,
+                      int nchild_args) override;
+  InfoOwner ShortVisit(Regexp*, bool) override { return AnyMatch(); }
 
-  virtual Info* ShortVisit(
-      Regexp* re,
-      Info* parent_arg);
-
-  bool latin1() { return latin1_; }
  private:
   bool latin1_;
 
@@ -409,33 +403,19 @@ Prefilter::InfoOwner Prefilter::BuildInfo(Regexp* re) {
 
   bool latin1 = (re->parse_flags() & Regexp::Latin1) != 0;
   Prefilter::Info::Walker w(latin1);
-  InfoOwner info(w.WalkExponential(re, NULL, 100000));
+  auto info = w.WalkExponential(re, false, 100000);
   if (w.stopped_early()) return {};
 
   return info;
 }
 
-Prefilter::Info* Prefilter::Info::Walker::ShortVisit(
-    Regexp* re, Prefilter::Info* parent_arg) {
-  return AnyMatch().release();
-}
-
-// Constructs the Prefilter::Info for the given regular expression.
-// Assumes re is simplified.
-Prefilter::Info* Prefilter::Info::Walker::PostVisit(
-    Regexp* re, Prefilter::Info* parent_arg,
-    Prefilter::Info* pre_arg, Prefilter::Info** child_args,
-    int nchild_args) {
-  // Walker transfers each child result to PostVisit. Adopt each slot
-  // exactly once and only release the final result back to Walker.
-  auto take = [child_args](int i) {
-    return InfoOwner(std::exchange(child_args[i], nullptr));
-  };
+// Constructs the Prefilter::Info for the simplified regular expression.
+Prefilter::InfoOwner Prefilter::Info::Walker::PostVisit(
+    Regexp* re, bool, bool, InfoOwner* children, int nchild_args) {
   InfoOwner info;
   switch (re->op()) {
     default:
     case kRegexpRepeat:
-      for (int i = 0; i < nchild_args; ++i) take(i).reset();
       info = EmptyString();
       RE2_LOG(DFATAL) << "Bad regexp op " << re->op();
       break;
@@ -456,7 +436,7 @@ Prefilter::Info* Prefilter::Info::Walker::PostVisit(
       break;
 
     case kRegexpLiteral:
-      if (latin1()) {
+      if (latin1_) {
         info = LiteralLatin1(re->rune());
       }
       else {
@@ -469,7 +449,7 @@ Prefilter::Info* Prefilter::Info::Walker::PostVisit(
         info = NoMatch();
         break;
       }
-      if (latin1()) {
+      if (latin1_) {
         info = LiteralLatin1(re->runes()[0]);
         for (int i = 1; i < re->nrunes(); i++) {
           info = Concat(std::move(info), LiteralLatin1(re->runes()[i]));
@@ -487,7 +467,7 @@ Prefilter::Info* Prefilter::Info::Walker::PostVisit(
       // Exact is concat of recent contiguous exact nodes.
       InfoOwner exact;
       for (int i = 0; i < nchild_args; i++) {
-        auto ci = take(i);
+        auto ci = std::move(children[i]);
         if (!ci->is_exact() ||
             (exact && ci->exact().size() * exact->exact().size() > 16)) {
           // Exact run is over.
@@ -504,20 +484,20 @@ Prefilter::Info* Prefilter::Info::Walker::PostVisit(
       break;
 
     case kRegexpAlternate:
-      info = take(0);
+      info = std::move(children[0]);
       for (int i = 1; i < nchild_args; i++)
-        info = Alt(std::move(info), take(i));
+        info = Alt(std::move(info), std::move(children[i]));
       break;
 
     case kRegexpStar:
     case kRegexpQuest:
       // Optional children impose no filtering constraint.
-      take(0).reset();
+      children[0].reset();
       info = AnyMatch();
       break;
 
     case kRegexpPlus:
-      info = Plus(take(0));
+      info = Plus(std::move(children[0]));
       break;
 
     case kRegexpAnyChar:
@@ -527,12 +507,12 @@ Prefilter::Info* Prefilter::Info::Walker::PostVisit(
       break;
 
     case kRegexpCharClass:
-      info = CClass(re->cc(), latin1());
+      info = CClass(re->cc(), latin1_);
       break;
 
     case kRegexpCapture:
       // These don't affect the set of matching strings.
-      info = take(0);
+      info = std::move(children[0]);
       break;
   }
 
@@ -540,7 +520,7 @@ Prefilter::Info* Prefilter::Info::Walker::PostVisit(
     RE2_LOG(ERROR) << "BuildInfo " << re->ToString()
                     << ": " << (info ? info->ToString() : "");
 
-  return info.release();
+  return info;
 }
 
 Prefilter::Owner Prefilter::FromRegexp(Regexp* re) {

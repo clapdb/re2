@@ -436,7 +436,7 @@ class Regexp {
   re2::String Dump();
 
   // Helper traversal class, defined fully in walker-inl.h.
-  template<typename T> class Walker;
+  template<typename T, typename Result = T> class Walker;
 
   // Compile to Prog.  See prog.h
   // Reverse prog expects to be run over text backward.
