@@ -262,6 +262,25 @@ class UniquePtr {
 
 static_assert(sizeof(UniquePtr<int>) == sizeof(int*));
 
+// Keep Allocator storage paired with its own destructor and deallocator.
+// This is distinct from adopting an object returned by a legacy factory.
+template <class T>
+struct DestroyAllocated {
+  void operator()(T* ptr) const noexcept {
+    ptr->~T();
+    Allocator<T>().deallocate(ptr, 1);
+  }
+};
+
+template <class T>
+using Allocated = UniquePtr<T, DestroyAllocated<T>>;
+
+template <class T, class... Args>
+[[nodiscard]] Allocated<T> AllocateOwned(Args&&... args) {
+  T* storage = Allocator<T>().allocate(1);
+  return Allocated<T>(::new (storage) T(std::forward<Args>(args)...));
+}
+
 template <class T>
 struct DeleteArray {
   void operator()(T* ptr) const noexcept { delete[] ptr; }

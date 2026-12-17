@@ -12,6 +12,7 @@
 
 #include "re2/support.h"
 #include "re2/pod_array.h"
+#include "re2/re2.h"
 #include "re2/regexp.h"
 #include "re2/walker-inl.h"
 #include "util/utf.h"
@@ -23,12 +24,11 @@ namespace re2 {
 // Returns false and sets *error (if error != NULL) on error.
 bool Regexp::SimplifyRegexp(re2::StringView src, ParseFlags flags,
                             re2::String* dst, RegexpStatus* status) {
-  Regexp* re = Parse(src, flags, status);
-  if (re == NULL)
+  internal::RegexpRef re(Parse(src, flags, status));
+  if (!re)
     return false;
-  Regexp* sre = re->Simplify();
-  re->Decref();
-  if (sre == NULL) {
+  internal::RegexpRef sre(re->Simplify());
+  if (!sre) {
     if (status) {
       status->set_code(kRegexpInternalError);
       status->set_error_arg(src);
@@ -36,7 +36,6 @@ bool Regexp::SimplifyRegexp(re2::StringView src, ParseFlags flags,
     return false;
   }
   *dst = sre->ToString();
-  sre->Decref();
   return true;
 }
 
@@ -177,23 +176,13 @@ class SimplifyWalker : public Regexp::Walker<Regexp*> {
 
 Regexp* Regexp::Simplify() {
   CoalesceWalker cw;
-  Regexp* cre = cw.Walk(this, NULL);
-  if (cre == NULL)
-    return NULL;
-  if (cw.stopped_early()) {
-    cre->Decref();
-    return NULL;
-  }
+  internal::RegexpRef cre(cw.Walk(this, NULL));
+  if (!cre || cw.stopped_early()) return NULL;
+
   SimplifyWalker sw;
-  Regexp* sre = sw.Walk(cre, NULL);
-  cre->Decref();
-  if (sre == NULL)
-    return NULL;
-  if (sw.stopped_early()) {
-    sre->Decref();
-    return NULL;
-  }
-  return sre;
+  internal::RegexpRef sre(sw.Walk(cre.get(), NULL));
+  if (sw.stopped_early()) return NULL;
+  return sre.release();
 }
 
 #define Simplify DontCallSimplify  // Avoid accidental recursion

@@ -16,12 +16,12 @@ namespace re2 {
 
 FilteredRE2::FilteredRE2()
     : compiled_(false),
-      prefilter_tree_(new PrefilterTree()) {
+      prefilter_tree_(internal::AllocateOwned<PrefilterTree>()) {
 }
 
 FilteredRE2::FilteredRE2(int min_atom_len)
     : compiled_(false),
-      prefilter_tree_(new PrefilterTree(min_atom_len)) {
+      prefilter_tree_(internal::AllocateOwned<PrefilterTree>(min_atom_len)) {
 }
 
 FilteredRE2::~FilteredRE2() = default;
@@ -33,7 +33,7 @@ FilteredRE2::FilteredRE2(FilteredRE2&& other)
   other.re2_vec_.clear();
   other.re2_vec_.shrink_to_fit();
   other.compiled_ = false;
-  other.prefilter_tree_.reset(new PrefilterTree());
+  other.prefilter_tree_ = internal::AllocateOwned<PrefilterTree>();
 }
 
 FilteredRE2& FilteredRE2::operator=(FilteredRE2&& other) {
@@ -45,7 +45,7 @@ FilteredRE2& FilteredRE2::operator=(FilteredRE2&& other) {
 
 RE2::ErrorCode FilteredRE2::Add(re2::StringView pattern,
                                 const RE2::Options& options, int* id) {
-  internal::UniquePtr<RE2> re(new RE2(pattern, options));
+  auto re = internal::AllocateOwned<RE2>(pattern, options);
   RE2::ErrorCode code = re->error_code();
 
   if (!re->ok()) {
@@ -74,8 +74,7 @@ void FilteredRE2::Compile(re2::Vector<re2::String>* atoms) {
   }
 
   for (size_t i = 0; i < re2_vec_.size(); i++) {
-    Prefilter* prefilter = Prefilter::FromRE2(re2_vec_[i].get());
-    prefilter_tree_->Add(prefilter);
+    prefilter_tree_->Add(Prefilter::FromRE2(re2_vec_[i].get()));
   }
   atoms->clear();
   prefilter_tree_->Compile(atoms);

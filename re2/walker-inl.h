@@ -122,15 +122,14 @@ template<typename T> struct WalkState {
   WalkState(Regexp* re, T parent)
     : re(re),
       n(-1),
-      parent_arg(parent),
-      child_args(NULL) { }
+      parent_arg(parent) { }
 
   Regexp* re;  // The regexp
   int n;  // The index of the next child to process; -1 means need to PreVisit
   T parent_arg;  // Accumulated arguments.
-  T pre_arg;
-  T child_arg;  // One-element buffer for child_args.
-  T* child_args;
+  T pre_arg{};
+  T child_arg{};  // One-element buffer for child_args.
+  internal::ArrayOwner<T> child_args;
 };
 
 template<typename T> Regexp::Walker<T>::Walker() {
@@ -148,8 +147,6 @@ template<typename T> void Regexp::Walker<T>::Reset() {
   if (!stack_.empty()) {
     RE2_LOG(DFATAL) << "Stack not empty.";
     while (!stack_.empty()) {
-      if (stack_.top().re->nsub_ > 1)
-        delete[] stack_.top().child_args;
       stack_.pop();
     }
   }
@@ -185,9 +182,8 @@ template<typename T> T Regexp::Walker<T>::WalkInternal(Regexp* re, T top_arg,
           break;
         }
         s->n = 0;
-        s->child_args = NULL;
         if (re->nsub_ > 1)
-          s->child_args = new T[re->nsub_];
+          s->child_args.reset(new T[re->nsub_]);
         [[fallthrough]];
       }
       default: {
@@ -195,7 +191,7 @@ template<typename T> T Regexp::Walker<T>::WalkInternal(Regexp* re, T top_arg,
           Regexp** sub = re->sub();
           if (s->n < re->nsub_) {
             if (use_copy && s->n > 0 && sub[s->n - 1] == sub[s->n]) {
-              s->child_args[s->n] = Copy(s->child_args[s->n - 1]);
+              s->child_args.get()[s->n] = Copy(s->child_args.get()[s->n - 1]);
               s->n++;
             } else {
               stack_.push(WalkState<T>(sub[s->n], s->pre_arg));
@@ -205,9 +201,7 @@ template<typename T> T Regexp::Walker<T>::WalkInternal(Regexp* re, T top_arg,
         }
 
         t = PostVisit(re, s->parent_arg, s->pre_arg,
-                      re->nsub_ == 1 ? &s->child_arg : s->child_args, s->n);
-        if (re->nsub_ > 1)
-          delete[] s->child_args;
+                      re->nsub_ == 1 ? &s->child_arg : s->child_args.get(), s->n);
         break;
       }
     }
@@ -218,8 +212,8 @@ template<typename T> T Regexp::Walker<T>::WalkInternal(Regexp* re, T top_arg,
     if (stack_.empty())
       return t;
     s = &stack_.top();
-    if (s->child_args != NULL)
-      s->child_args[s->n] = t;
+    if (s->child_args)
+      s->child_args.get()[s->n] = t;
     else
       s->child_arg = t;
     s->n++;

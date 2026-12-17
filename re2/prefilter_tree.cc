@@ -29,8 +29,7 @@ PrefilterTree::PrefilterTree(int min_atom_len)
 
 PrefilterTree::~PrefilterTree() = default;
 
-void PrefilterTree::Add(Prefilter* prefilter) {
-  internal::UniquePtr<Prefilter> root(prefilter);
+void PrefilterTree::Add(Prefilter::Owner root) {
   if (compiled_) {
     RE2_LOG(DFATAL) << "Add called after Compile.";
     return;

@@ -42,6 +42,35 @@ TEST(FilteredRE2Test, EmptyTest) {
   EXPECT_EQ(size_t{0}, v.matches.size());
 }
 
+TEST(FilteredRE2Test, NestedWalkerOwnership) {
+  FilterTestVars v;
+  int id;
+  const char* patterns[] = {
+      "^((alpha|beta)(gamma)?(delta)*)$",
+      "^(foo|bar){2,4}(qux)+$",
+      "(abc|def|ghi|jkl|mno)(xyz|uvw|rst|opq).*end",
+  };
+  for (const char* pattern : patterns)
+    ASSERT_EQ(RE2::NoError, v.f.Add(pattern, v.opts, &id));
+  v.f.Compile(&v.atoms);
+  ASSERT_FALSE(v.atoms.empty());
+
+  // Compare the compiled filter with direct evaluation after the
+  // temporary walker results and simplified expressions have gone away.
+  const char* inputs[] = {"alpha", "betagammadeltadelta", "foobarqux",
+                          "foofoofooquxqux", "abcxyztailend", "mnorstend",
+                          "alphaextra", "fooqux", "abcdef", ""};
+  for (const char* input : inputs) {
+    v.atom_indices.clear();
+    const re2::String text(input);
+    for (size_t i = 0; i < v.atoms.size(); ++i)
+      if (text.find(v.atoms[i]) != re2::String::npos)
+        v.atom_indices.push_back(static_cast<int>(i));
+    EXPECT_EQ(v.f.SlowFirstMatch(text), v.f.FirstMatch(text, v.atom_indices))
+        << input;
+  }
+}
+
 TEST(FilteredRE2Test, SmallOrTest) {
   FilterTestVars v(4);  // override the minimum atom length
   int id;

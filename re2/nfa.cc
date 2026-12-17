@@ -72,13 +72,6 @@ class NFA {
   struct ThreadBlock {
     Thread slots[32];
   };
-  struct DisposeBlock {
-    void operator()(ThreadBlock* block) const noexcept {
-      block->~ThreadBlock();
-      Allocator<ThreadBlock>().deallocate(block, 1);
-    }
-  };
-
   // State for explicit stack in AddToThreadq.
   struct AddState {
     int id;     // Inst to process
@@ -127,7 +120,7 @@ class NFA {
   const char* etext_;         // end of text (for endmatch_)
   Threadq q0_, q1_;           // pre-allocated for Search.
   PODArray<AddState> stack_;  // pre-allocated for AddToThreadq
-  re2::Vector<internal::UniquePtr<ThreadBlock, DisposeBlock>> arena_;
+  re2::Vector<internal::Allocated<ThreadBlock>> arena_;
   size_t arena_used_ = 0;  // thread arena
   Thread* freelist_;          // thread freelist
   PODArray<const char*> match_;        // best match so far
@@ -166,8 +159,7 @@ NFA::Thread* NFA::AllocThread() {
     return t;
   }
   if (arena_used_ % 32 == 0) {
-    auto* storage = Allocator<ThreadBlock>().allocate(1);
-    arena_.emplace_back(new (storage) ThreadBlock);
+    arena_.push_back(internal::AllocateOwned<ThreadBlock>());
   }
   t = &arena_[arena_used_ / 32]->slots[arena_used_ % 32];
   ++arena_used_;

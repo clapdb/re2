@@ -32,7 +32,7 @@ class PrefilterTree {
   // Adds the prefilter for the next regexp. Note that we assume that
   // Add called sequentially for all regexps. All Add calls
   // must precede Compile.
-  void Add(Prefilter* prefilter);
+  void Add(Prefilter::Owner root);
 
   // The Compile returns a vector of string in atom_vec.
   // Call this after all the prefilters are added through Add.
@@ -129,7 +129,7 @@ class PrefilterTree {
   re2::Vector<int> unfiltered_;
 
   // vector of Prefilter for all regexps.
-  re2::Vector<internal::UniquePtr<Prefilter>> prefilter_vec_;
+  re2::Vector<Prefilter::Owner> prefilter_vec_;
 
   // Atom index in returned strings to entry id mapping.
   re2::Vector<int> atom_index_to_id_;
