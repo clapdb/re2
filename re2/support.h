@@ -18,6 +18,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "re2/safecpp_re2.h"
+
 namespace re2 {
 // This allocator never calls the C++ allocation/exception runtime.
 // Like RE2's other allocation sites, an allocation failure is fatal.
@@ -30,14 +32,34 @@ struct Allocator {
   template <class U>
   Allocator(const Allocator<U>&) {}
   T* allocate(size_t n) {
+    size_t bytes = 0;
+#if defined(RE2_USE_SAFECPP)
+    if (!re2::safe::checked_mul_size(n, sizeof(T), &bytes)) {
+      SAFECPP_TRAP("re2 Allocator allocation size overflow");
+    }
+#else
     if (n > SIZE_MAX / sizeof(T)) abort();
+    bytes = n * sizeof(T);
+#endif
     void* p;
     if constexpr (alignof(T) > alignof(max_align_t)) {
-      if (posix_memalign(&p, alignof(T), n * sizeof(T))) abort();
+      if (posix_memalign(&p, alignof(T), bytes ? bytes : alignof(T))) {
+#if defined(RE2_USE_SAFECPP)
+        SAFECPP_TRAP("re2 Allocator aligned allocation failed");
+#else
+        abort();
+#endif
+      }
     } else {
-      p = malloc(n ? n * sizeof(T) : 1);
+      p = malloc(bytes ? bytes : 1);
     }
-    if (!p) abort();
+    if (!p) {
+#if defined(RE2_USE_SAFECPP)
+      SAFECPP_TRAP("re2 Allocator out of memory");
+#else
+      abort();
+#endif
+    }
     return static_cast<T*>(p);
   }
   void deallocate(T* p, size_t) { free(p); }
@@ -86,16 +108,53 @@ class StringView {
   constexpr const char* begin() const { return p_; }
   constexpr const char* end() const { return n_ ? p_ + n_ : p_; }
   constexpr const char& operator[](size_t i) const { return p_[i]; }
-  constexpr char front() const { return p_[0]; }
-  constexpr char back() const { return p_[n_ - 1]; }
+  constexpr char front() const {
+#if defined(RE2_USE_SAFECPP)
+    if (n_ == 0 || p_ == nullptr) SAFECPP_TRAP("re2 StringView::front on empty");
+#endif
+    return p_[0];
+  }
+  constexpr char back() const {
+#if defined(RE2_USE_SAFECPP)
+    if (n_ == 0 || p_ == nullptr) SAFECPP_TRAP("re2 StringView::back on empty");
+#endif
+    return p_[n_ - 1];
+  }
   void remove_prefix(size_t n) {
+#if defined(RE2_USE_SAFECPP)
+    size_t next = 0;
+    if (!re2::safe::checked_sub_size(n_, n, &next)) {
+      SAFECPP_TRAP("re2 StringView::remove_prefix out of bounds");
+    }
+    if (n) p_ += n;
+    n_ = next;
+#else
     if (n) p_ += n;
     n_ -= n;
+#endif
   }
-  void remove_suffix(size_t n) { n_ -= n; }
+  void remove_suffix(size_t n) {
+#if defined(RE2_USE_SAFECPP)
+    size_t next = 0;
+    if (!re2::safe::checked_sub_size(n_, n, &next)) {
+      SAFECPP_TRAP("re2 StringView::remove_suffix out of bounds");
+    }
+    n_ = next;
+#else
+    n_ -= n;
+#endif
+  }
   StringView substr(size_t pos = 0, size_t n = npos) const {
+#if defined(RE2_USE_SAFECPP)
+    size_t rem = 0;
+    if (!re2::safe::checked_sub_size(n_, pos, &rem)) {
+      SAFECPP_TRAP("re2 StringView::substr out of bounds");
+    }
+    return StringView(pos ? p_ + pos : p_, n < rem ? n : rem);
+#else
     if (pos > n_) abort();
     return StringView(pos ? p_ + pos : p_, n < n_ - pos ? n : n_ - pos);
+#endif
   }
   int compare(StringView b) const {
     size_t n = n_ < b.n_ ? n_ : b.n_;
@@ -451,8 +510,16 @@ struct HashState {
   void add(Span<T> x) {
     static_assert(std::is_integral_v<T> ||
                   std::is_integral_v<std::remove_const_t<T>>);
+    size_t bytes = 0;
+#if defined(RE2_USE_SAFECPP)
+    if (!re2::safe::checked_mul_size(x.size(), sizeof(T), &bytes)) {
+      SAFECPP_TRAP("re2 HashState::add span byte length overflow");
+    }
+#else
+    bytes = x.size() * sizeof(T);
+#endif
     mix(stdb::container::dense_hash<std::string_view>{}(std::string_view(
-        reinterpret_cast<const char*>(x.begin()), x.size() * sizeof(T))));
+        reinterpret_cast<const char*>(x.begin()), bytes)));
   }
   void mix(size_t x) {
     x ^= x >> 30;

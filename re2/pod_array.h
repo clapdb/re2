@@ -20,7 +20,7 @@ class PODArray {
   PODArray()
       : ptr_() {}
   explicit PODArray(int len)
-      : ptr_(re2::Allocator<T>().allocate(len), Deleter(len)) {}
+      : ptr_(allocate_checked(len), Deleter(len)) {}
 
   T* data() const {
     return ptr_.get();
@@ -35,6 +35,18 @@ class PODArray {
   }
 
  private:
+  static T* allocate_checked(int len) {
+#if defined(RE2_USE_SAFECPP)
+    re2::safe::NonNegativeInt bounded_len;
+    if (!bounded_len.try_set(len)) {
+      SAFECPP_TRAP("re2 PODArray negative length");
+    }
+    return re2::Allocator<T>().allocate(
+        static_cast<size_t>(bounded_len.value()));
+#else
+    return re2::Allocator<T>().allocate(static_cast<size_t>(len));
+#endif
+  }
   struct Deleter {
     Deleter()
         : len_(0) {}

@@ -10,7 +10,27 @@ include(CMakePackageConfigHelpers)
 include(CTest)
 include(GNUInstallDirs)
 
-set(RE2_CXX_VERSION cxx_std_20)
+set(RE2_CXX_VERSION cxx_std_23)
+
+option(RE2_SAFECPP "Harden RE2 core primitives with rutlang-ai/safecpp" ON)
+set(RE2_SAFECPP_DIR "" CACHE PATH "Optional local path to rutlang-ai/safecpp checkout")
+
+if(RE2_SAFECPP)
+  if(RE2_SAFECPP_DIR)
+    set(_RE2_SAFECPP_INCLUDE_DIR "${RE2_SAFECPP_DIR}/include")
+  else()
+    include(FetchContent)
+    FetchContent_Declare(
+      safecpp
+      GIT_REPOSITORY https://github.com/rutlang-ai/safecpp.git
+      GIT_TAG be3746c77ef8bbf857ed1e51268f0dd2df93d622
+      GIT_SHALLOW TRUE)
+    set(SAFECPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(SAFECPP_BUILD_CLANG_PLUGIN OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(safecpp)
+    set(_RE2_SAFECPP_INCLUDE_DIR "${safecpp_SOURCE_DIR}/include")
+  endif()
+endif()
 
 option(BUILD_SHARED_LIBS "build shared libraries" OFF)
 option(RE2_USE_ICU "build against ICU for full Unicode properties support" OFF)
@@ -113,6 +133,7 @@ set(RE2_SOURCES
 set(RE2_HEADERS
     re2/filtered_re2.h
     re2/re2.h
+    re2/safecpp_re2.h
     re2/set.h
     re2/stringpiece.h
     re2/support.h
@@ -152,6 +173,10 @@ if(BUILD_SHARED_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TARGET re2 APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/libre2.symbols")
 endif()
 target_include_directories(re2 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>)
+if(RE2_SAFECPP)
+  target_include_directories(re2 PUBLIC $<BUILD_INTERFACE:${_RE2_SAFECPP_INCLUDE_DIR}>)
+  target_compile_definitions(re2 PUBLIC RE2_USE_SAFECPP=1)
+endif()
 # CMake gives "set_target_properties called with incorrect number of arguments."
 # errors if we don't quote ${RE2_HEADERS}, so quote it despite prevailing style.
 set_target_properties(re2 PROPERTIES PUBLIC_HEADER "${RE2_HEADERS}")
