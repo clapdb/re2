@@ -25,6 +25,7 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
         run: |
+          brew pin cmake
           brew install googletest google-benchmark
         shell: bash
       - run: make && make test
