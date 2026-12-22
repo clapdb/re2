@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   build-appleclang:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
