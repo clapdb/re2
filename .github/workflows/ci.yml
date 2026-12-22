@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ver: [13, 14]
+        ver: [14]
     env:
       CC: gcc-${{ matrix.ver }}
       CXX: g++-${{ matrix.ver }}
