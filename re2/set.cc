@@ -102,10 +102,10 @@ bool RE2::Set::Compile() {
 
   // Sort the elements by their patterns. This is good enough for now
   // until we have a Regexp comparison function. (Maybe someday...)
-  std::sort(elem_.begin(), elem_.end(),
-            [](const Elem& a, const Elem& b) -> bool {
-              return a.first < b.first;
-            });
+  re2::internal::Sort(elem_.begin(), elem_.end(),
+                      [](const Elem& a, const Elem& b) -> bool {
+                        return a.first < b.first;
+                      });
 
   PODArray<re2::Regexp*> sub(size_);
   for (int i = 0; i < size_; i++)

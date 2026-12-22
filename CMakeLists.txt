@@ -12,7 +12,7 @@ include(GNUInstallDirs)
 
 set(RE2_CXX_VERSION cxx_std_23)
 
-option(RE2_SAFECPP "Harden RE2 core primitives with rutlang-ai/safecpp" ON)
+option(RE2_SAFECPP "Harden RE2 core primitives with rutlang-ai/safecpp" OFF)
 set(RE2_SAFECPP_DIR "" CACHE PATH "Optional local path to rutlang-ai/safecpp checkout")
 
 if(RE2_SAFECPP)

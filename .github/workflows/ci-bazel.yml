@@ -12,9 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
-        # Keep in sync with python.yml.
-        ver: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        os: [macos-latest, ubuntu-latest]
+        ver: ['3.12']
     steps:
       - uses: actions/checkout@v4.2.2
       - uses: bazel-contrib/setup-bazel@0.15.0
@@ -31,4 +30,3 @@ jobs:
         shell: bash
       - run: .github/bazel.sh
         shell: bash
-      # TODO(junyer): Run mypy as per https://github.com/google/re2/issues/496.

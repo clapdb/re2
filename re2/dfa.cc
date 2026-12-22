@@ -414,7 +414,7 @@ DFA::State* DFA::WorkqToCachedState(Workq* q, Workq* mq, uint32_t flag) {
       int* markp = ip;
       while (markp < ep && *markp != Mark)
         markp++;
-      std::sort(ip, markp);
+      re2::internal::Sort(ip, markp);
       if (markp < ep)
         markp++;
       ip = markp;
@@ -427,7 +427,7 @@ DFA::State* DFA::WorkqToCachedState(Workq* q, Workq* mq, uint32_t flag) {
   if (kind_ == Prog::kManyMatch) {
     int* ip = inst.data();
     int* ep = ip + n;
-    std::sort(ip, ep);
+    re2::internal::Sort(ip, ep);
   }
 
   // Append MatchSep and the match IDs in mq if necessary.

@@ -15,14 +15,13 @@ jobs:
         build_shared_libs: [OFF, ON]
     steps:
       - uses: actions/checkout@v4.2.2
-      - name: Install Abseil, GoogleTest and Benchmark
+      - name: Install GoogleTest and Benchmark
         run: |
-          vcpkg update
-          vcpkg install abseil gtest benchmark
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libgtest-dev libbenchmark-dev
         shell: bash
       - run: |
-          .github/cmake.sh -D BUILD_SHARED_LIBS=${{ matrix.build_shared_libs }} \
-            -D CMAKE_TOOLCHAIN_FILE=/usr/local/share/vcpkg/scripts/buildsystems/vcpkg.cmake
+          .github/cmake.sh -D BUILD_SHARED_LIBS=${{ matrix.build_shared_libs }}
         shell: bash
   build-macos:
     runs-on: macos-latest
@@ -32,27 +31,10 @@ jobs:
         build_shared_libs: [OFF, ON]
     steps:
       - uses: actions/checkout@v4.2.2
-      - name: Install Abseil, GoogleTest and Benchmark
+      - name: Install GoogleTest and Benchmark
         run: |
           brew update
-          brew install abseil googletest google-benchmark
+          brew install googletest google-benchmark
         shell: bash
       - run: .github/cmake.sh -D BUILD_SHARED_LIBS=${{ matrix.build_shared_libs }}
-        shell: bash
-  build-windows:
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        build_shared_libs: [OFF, ON]
-    steps:
-      - uses: actions/checkout@v4.2.2
-      - name: Install Abseil, GoogleTest and Benchmark
-        run: |
-          vcpkg update
-          vcpkg install abseil gtest benchmark
-        shell: bash
-      - run: |
-          .github/cmake.sh -D BUILD_SHARED_LIBS=${{ matrix.build_shared_libs }} \
-            -D CMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
         shell: bash

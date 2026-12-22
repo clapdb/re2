@@ -568,7 +568,7 @@ void Prog::Flatten() {
 
   // Second pass: Marks "dominator roots".
   SparseArray<int> sorted(rootmap);
-  std::sort(sorted.begin(), sorted.end(), sorted.less);
+  re2::internal::Sort(sorted.begin(), sorted.end(), sorted.less);
   for (SparseArray<int>::const_iterator i = sorted.end() - 1;
        i != sorted.begin();
        --i) {
@@ -966,7 +966,7 @@ static internal::ArrayOwner<uint64_t> BuildShiftDFA(re2::String prefix) {
 
   // Sort and unique the bytes of the prefix to avoid repeating work while we
   // record transitions. This clobbers the prefix, but it's no longer needed.
-  std::sort(prefix.begin(), prefix.end());
+  re2::internal::Sort(prefix.begin(), prefix.end());
   prefix.erase(std::unique(prefix.begin(), prefix.end()), prefix.end());
 
   // Construct the DFA.

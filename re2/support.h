@@ -648,6 +648,42 @@ struct LogVoidify {
 };
 }  // namespace internal
 }  // namespace re2
+namespace re2 {
+namespace internal {
+
+// Freestanding O(n log n) in-place heapsort so AppleClang -nostdlib++ does not
+// emit extern references to libc++'s std::__1::__sort<...>.
+template <typename RandomIt, typename Compare>
+inline void Sort(RandomIt first, RandomIt last, Compare comp) {
+  const ptrdiff_t n = last - first;
+  if (n < 2) return;
+  auto sift_down = [&](ptrdiff_t start, ptrdiff_t end) {
+    ptrdiff_t root = start;
+    while (root * 2 + 1 < end) {
+      ptrdiff_t child = root * 2 + 1;
+      if (child + 1 < end && comp(first[child], first[child + 1])) child++;
+      if (!comp(first[root], first[child])) return;
+      using std::swap;
+      swap(first[root], first[child]);
+      root = child;
+    }
+  };
+  for (ptrdiff_t start = (n - 2) / 2; start >= 0; --start) sift_down(start, n);
+  for (ptrdiff_t end = n - 1; end > 0; --end) {
+    using std::swap;
+    swap(first[0], first[end]);
+    sift_down(0, end);
+  }
+}
+
+template <typename RandomIt>
+inline void Sort(RandomIt first, RandomIt last) {
+  Sort(first, last, [](const auto& a, const auto& b) { return a < b; });
+}
+
+}  // namespace internal
+}  // namespace re2
+
 #define RE2_ARRAYSIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define RE2_NO_THREAD_SAFETY_ANALYSIS
 #define RE2_LOG(s) ::re2::internal::Log(::re2::internal::s, __FILE__, __LINE__)

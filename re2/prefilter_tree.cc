@@ -282,7 +282,7 @@ void PrefilterTree::RegexpsGivenStrings(
 
     for (int id : unfiltered_) regexps->push_back(id);
   }
-  std::sort(regexps->begin(), regexps->end());
+  re2::internal::Sort(regexps->begin(), regexps->end());
 }
 
 void PrefilterTree::PropagateMatch(const re2::Vector<int>& atom_ids,
