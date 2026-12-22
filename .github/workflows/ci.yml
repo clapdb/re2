@@ -20,8 +20,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
       - name: Install GoogleTest and Benchmark
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
         run: |
-          brew update
           brew install googletest google-benchmark
         shell: bash
       - run: make && make test
