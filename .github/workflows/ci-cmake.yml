@@ -37,8 +37,15 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
         run: |
-          brew pin cmake
-          brew install googletest google-benchmark
+          brew install googletest
+          git clone --depth 1 --branch v1.9.1 https://github.com/google/benchmark.git /tmp/benchmark
+          cmake -S /tmp/benchmark -B /tmp/benchmark/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBENCHMARK_ENABLE_TESTING=OFF \
+            -DBENCHMARK_ENABLE_GTEST_TESTS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$(brew --prefix)"
+          cmake --build /tmp/benchmark/build --parallel
+          cmake --install /tmp/benchmark/build
         shell: bash
       - run: .github/cmake.sh -D BUILD_SHARED_LIBS=${{ matrix.build_shared_libs }}
         shell: bash
