@@ -21,6 +21,40 @@ void* operator new(size_t n, const std::nothrow_t&) noexcept {
   return malloc(n ? n : 1);
 }
 void operator delete(void* p, const std::nothrow_t&) noexcept { free(p); }
+void* operator new(size_t n, std::align_val_t al) {
+  size_t alignment = static_cast<size_t>(al);
+  if (alignment < sizeof(void*)) alignment = sizeof(void*);
+  void* p = nullptr;
+  if (posix_memalign(&p, alignment, n ? n : 1) != 0 || !p) abort();
+  return p;
+}
+void* operator new[](size_t n, std::align_val_t al) {
+  return ::operator new(n, al);
+}
+void* operator new(size_t n, std::align_val_t al,
+                   const std::nothrow_t&) noexcept {
+  size_t alignment = static_cast<size_t>(al);
+  if (alignment < sizeof(void*)) alignment = sizeof(void*);
+  void* p = nullptr;
+  if (posix_memalign(&p, alignment, n ? n : 1) != 0) return nullptr;
+  return p;
+}
+void* operator new[](size_t n, std::align_val_t al,
+                     const std::nothrow_t& nt) noexcept {
+  return ::operator new(n, al, nt);
+}
+void operator delete(void* p, std::align_val_t) noexcept { free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { free(p); }
+void operator delete(void* p, size_t, std::align_val_t) noexcept { free(p); }
+void operator delete[](void* p, size_t, std::align_val_t) noexcept { free(p); }
+void operator delete(void* p, std::align_val_t,
+                     const std::nothrow_t&) noexcept {
+  free(p);
+}
+void operator delete[](void* p, std::align_val_t,
+                       const std::nothrow_t&) noexcept {
+  free(p);
+}
 // Guard storage is supplied by the compiler. The low byte must equal one only
 // after initialization has completed. Bit 8 marks initialization in progress.
 extern "C" int __cxa_guard_acquire(unsigned long long* p) {
