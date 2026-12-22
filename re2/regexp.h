@@ -88,16 +88,16 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include <map>
-#include <set>
-#include <string>
 
-#include "util/util.h"
-#include "util/logging.h"
+
+#include "re2/support.h"
 #include "util/utf.h"
-#include "re2/stringpiece.h"
 
 namespace re2 {
+namespace internal {
+class RegexpRef;
+}  // namespace internal
+
 
 // Keep in sync with string list kOpcodeNames[] in testing/dump.cc
 enum RegexpOp {
@@ -195,10 +195,10 @@ class RegexpStatus {
   ~RegexpStatus() { delete tmp_; }
 
   void set_code(RegexpStatusCode code) { code_ = code; }
-  void set_error_arg(const StringPiece& error_arg) { error_arg_ = error_arg; }
-  void set_tmp(std::string* tmp) { delete tmp_; tmp_ = tmp; }
+  void set_error_arg(re2::StringView error_arg) { error_arg_ = error_arg; }
+  void set_tmp(re2::String* tmp) { delete tmp_; tmp_ = tmp; }
   RegexpStatusCode code() const { return code_; }
-  const StringPiece& error_arg() const { return error_arg_; }
+  re2::StringView error_arg() const { return error_arg_; }
   bool ok() const { return code() == kRegexpSuccess; }
 
   // Copies state from status.
@@ -206,16 +206,16 @@ class RegexpStatus {
 
   // Returns text equivalent of code, e.g.:
   //   "Bad character class"
-  static std::string CodeText(RegexpStatusCode code);
+  static re2::String CodeText(RegexpStatusCode code);
 
   // Returns text describing error, e.g.:
   //   "Bad character class: [z-a]"
-  std::string Text() const;
+  re2::String Text() const;
 
  private:
-  RegexpStatusCode code_;  // Kind of error
-  StringPiece error_arg_;  // Piece of regexp containing syntax error.
-  std::string* tmp_;       // Temporary storage, possibly where error_arg_ is.
+  RegexpStatusCode code_;        // Kind of error.
+  re2::StringView error_arg_;  // Piece of regexp containing syntax error.
+  re2::String* tmp_;             // Temporary storage, possibly for error_arg_.
 
   RegexpStatus(const RegexpStatus&) = delete;
   RegexpStatus& operator=(const RegexpStatus&) = delete;
@@ -333,15 +333,42 @@ class Regexp {
       return submany_;
   }
 
-  int min() { DCHECK_EQ(op_, kRegexpRepeat); return min_; }
-  int max() { DCHECK_EQ(op_, kRegexpRepeat); return max_; }
-  Rune rune() { DCHECK_EQ(op_, kRegexpLiteral); return rune_; }
-  CharClass* cc() { DCHECK_EQ(op_, kRegexpCharClass); return cc_; }
-  int cap() { DCHECK_EQ(op_, kRegexpCapture); return cap_; }
-  const std::string* name() { DCHECK_EQ(op_, kRegexpCapture); return name_; }
-  Rune* runes() { DCHECK_EQ(op_, kRegexpLiteralString); return runes_; }
-  int nrunes() { DCHECK_EQ(op_, kRegexpLiteralString); return nrunes_; }
-  int match_id() { DCHECK_EQ(op_, kRegexpHaveMatch); return match_id_; }
+  int min() {
+    RE2_DCHECK_EQ(op_, kRegexpRepeat);
+    return min_;
+  }
+  int max() {
+    RE2_DCHECK_EQ(op_, kRegexpRepeat);
+    return max_;
+  }
+  Rune rune() {
+    RE2_DCHECK_EQ(op_, kRegexpLiteral);
+    return rune_;
+  }
+  CharClass* cc() {
+    RE2_DCHECK_EQ(op_, kRegexpCharClass);
+    return cc_;
+  }
+  int cap() {
+    RE2_DCHECK_EQ(op_, kRegexpCapture);
+    return cap_;
+  }
+  const re2::String* name() {
+    RE2_DCHECK_EQ(op_, kRegexpCapture);
+    return name_;
+  }
+  Rune* runes() {
+    RE2_DCHECK_EQ(op_, kRegexpLiteralString);
+    return runes_;
+  }
+  int nrunes() {
+    RE2_DCHECK_EQ(op_, kRegexpLiteralString);
+    return nrunes_;
+  }
+  int match_id() {
+    RE2_DCHECK_EQ(op_, kRegexpHaveMatch);
+    return match_id_;
+  }
 
   // Increments reference count, returns object as convenience.
   Regexp* Incref();
@@ -352,7 +379,7 @@ class Regexp {
   // Parses string s to produce regular expression, returned.
   // Caller must release return value with re->Decref().
   // On failure, sets *status (if status != NULL) and returns NULL.
-  static Regexp* Parse(const StringPiece& s, ParseFlags flags,
+  static Regexp* Parse(re2::StringView s, ParseFlags flags,
                        RegexpStatus* status);
 
   // Returns a _new_ simplified version of the current regexp.
@@ -369,8 +396,8 @@ class Regexp {
   // Parses the regexp src and then simplifies it and sets *dst to the
   // string representation of the simplified form.  Returns true on success.
   // Returns false and sets *status (if status != NULL) on parse error.
-  static bool SimplifyRegexp(const StringPiece& src, ParseFlags flags,
-                             std::string* dst, RegexpStatus* status);
+  static bool SimplifyRegexp(re2::StringView src, ParseFlags flags,
+                             re2::String* dst, RegexpStatus* status);
 
   // Returns the number of capturing groups in the regexp.
   int NumCaptures();
@@ -379,16 +406,16 @@ class Regexp {
   // Returns a map from names to capturing group indices,
   // or NULL if the regexp contains no named capture groups.
   // The caller is responsible for deleting the map.
-  std::map<std::string, int>* NamedCaptures();
+  re2::Map<re2::String, int>* NamedCaptures();
 
   // Returns a map from capturing group indices to capturing group
   // names or NULL if the regexp contains no named capture groups. The
   // caller is responsible for deleting the map.
-  std::map<int, std::string>* CaptureNames();
+  re2::Map<int, re2::String>* CaptureNames();
 
   // Returns a string representation of the current regexp,
   // using as few parentheses as possible.
-  std::string ToString();
+  re2::String ToString();
 
   // Convenience functions.  They consume the passed reference,
   // so in many cases you should use, e.g., Plus(re->Incref(), flags).
@@ -410,10 +437,10 @@ class Regexp {
 
   // Debugging function.  Returns string format for regexp
   // that makes structure clear.  Does NOT use regexp syntax.
-  std::string Dump();
+  re2::String Dump();
 
   // Helper traversal class, defined fully in walker-inl.h.
-  template<typename T> class Walker;
+  template<typename T, typename Result = T> class Walker;
 
   // Compile to Prog.  See prog.h
   // Reverse prog expects to be run over text backward.
@@ -439,7 +466,7 @@ class Regexp {
   // follows it.
   // Callers should expect *prefix, *foldcase and *suffix to be "zeroed"
   // regardless of the return value.
-  bool RequiredPrefix(std::string* prefix, bool* foldcase,
+  bool RequiredPrefix(re2::String* prefix, bool* foldcase,
                       Regexp** suffix);
 
   // Whether every match of this regexp must be unanchored and
@@ -447,7 +474,7 @@ class Regexp {
   // case-folding).  If so, returns the prefix.
   // Callers should expect *prefix and *foldcase to be "zeroed"
   // regardless of the return value.
-  bool RequiredPrefixForAccel(std::string* prefix, bool* foldcase);
+  bool RequiredPrefixForAccel(re2::String* prefix, bool* foldcase);
 
   // Controls the maximum repeat count permitted by the parser.
   // FOR FUZZING ONLY.
@@ -467,7 +494,7 @@ class Regexp {
   class ParseState;
 
   friend class ParseState;
-  friend bool ParseCharClass(StringPiece* s, Regexp** out_re,
+  friend bool ParseCharClass(re2::StringView* s, Regexp** out_re,
                              RegexpStatus* status);
 
   // Helper for testing [sic].
@@ -502,7 +529,7 @@ class Regexp {
 
   // Removes LeadingRegexp(re) from re and returns the remainder.
   // Might edit re in place.
-  static Regexp* RemoveLeadingRegexp(Regexp* re);
+  static internal::RegexpRef RemoveLeadingRegexp(internal::RegexpRef re);
 
   // Simplifies an alternation of literal strings by factoring out
   // common prefixes.
@@ -516,7 +543,7 @@ class Regexp {
 
   // Allocate space for n sub-regexps.
   void AllocSub(int n) {
-    DCHECK(n >= 0 && static_cast<uint16_t>(n) == n);
+    RE2_DCHECK(n >= 0 && static_cast<uint16_t>(n) == n);
     if (n > 1)
       submany_ = new Regexp*[n];
     nsub_ = static_cast<uint16_t>(n);
@@ -577,7 +604,7 @@ class Regexp {
     };
     struct {  // Capture
       int cap_;
-      std::string* name_;
+      re2::String* name_;
     };
     struct {  // LiteralString
       int nrunes_;
@@ -600,7 +627,7 @@ class Regexp {
 };
 
 // Character class set: contains non-overlapping, non-abutting RuneRanges.
-typedef std::set<RuneRange, RuneRangeLess> RuneRangeSet;
+typedef re2::OrderedSet<RuneRange, RuneRangeLess> RuneRangeSet;
 
 class CharClassBuilder {
  public:

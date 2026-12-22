@@ -6,11 +6,14 @@
 
 include(CMakeFindDependencyMacro)
 
-set_and_check(re2_INCLUDE_DIR ${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@)
-
 if(UNIX)
   set(THREADS_PREFER_PTHREAD_FLAG ON)
   find_dependency(Threads REQUIRED)
+endif()
+
+
+if(@RE2_USE_ICU@)
+  find_dependency(ICU REQUIRED COMPONENTS uc)
 endif()
 
 check_required_components(re2)

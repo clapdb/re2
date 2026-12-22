@@ -5,16 +5,11 @@
 #ifndef UTIL_STRUTIL_H_
 #define UTIL_STRUTIL_H_
 
-#include <string>
-
-#include "re2/stringpiece.h"
-#include "util/util.h"
+#include "re2/support.h"
 
 namespace re2 {
 
-std::string CEscape(const StringPiece& src);
-void PrefixSuccessor(std::string* prefix);
-std::string StringPrintf(const char* format, ...);
+void PrefixSuccessor(re2::String* prefix);
 
 }  // namespace re2
 

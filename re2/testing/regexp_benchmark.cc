@@ -7,21 +7,16 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+
 #include <string>
 #include <thread>
-#include <unordered_map>
-#include <utility>
 
-#include "util/benchmark.h"
-#include "util/test.h"
-#include "util/flags.h"
-#include "util/logging.h"
-#include "util/malloc_counter.h"
-#include "util/strutil.h"
+#include "re2/testing/support.h"
+#include "benchmark/benchmark.h"
 #include "re2/prog.h"
 #include "re2/re2.h"
 #include "re2/regexp.h"
-#include "util/mutex.h"
+#include "util/malloc_counter.h"
 #include "util/pcre.h"
 
 namespace re2 {
@@ -41,15 +36,16 @@ void Test() {
   RE2_CHECK(prog->IsOnePass());
   RE2_CHECK(prog->CanBitState());
   const char* text = "650-253-0001";
-  StringPiece sp[4];
-  RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 4));
+  re2::StringView sp[4];
+  RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored, Prog::kFullMatch,
+                                 sp, 4));
   RE2_CHECK_EQ(sp[0], "650-253-0001");
   RE2_CHECK_EQ(sp[1], "650");
   RE2_CHECK_EQ(sp[2], "253");
   RE2_CHECK_EQ(sp[3], "0001");
   delete prog;
   re->Decref();
-  LOG(INFO) << "test passed\n";
+  RE2_LOG(INFO) << "test passed\n";
 }
 
 void MemoryUsage() {
@@ -59,24 +55,26 @@ void MemoryUsage() {
     MallocCounter mc(MallocCounter::THIS_THREAD_ONLY);
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
-    // Can't pass mc.HeapGrowth() and mc.PeakHeapGrowth() to LOG(INFO) directly,
-    // because LOG(INFO) might do a big allocation before they get evaluated.
-    fprintf(stderr, "Regexp: %7lld bytes (peak=%lld)\n",
-            mc.HeapGrowth(), mc.PeakHeapGrowth());
+    // Can't pass mc.HeapGrowth() and mc.PeakHeapGrowth() to RE2_LOG(INFO)
+    // directly because RE2_LOG(INFO) might do a big allocation before they
+    // get evaluated.
+    re2::internal::FPrintF(stderr, "Regexp: %7d bytes (peak=%d)\n",
+                  mc.HeapGrowth(), mc.PeakHeapGrowth());
     mc.Reset();
 
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
     RE2_CHECK(prog->IsOnePass());
     RE2_CHECK(prog->CanBitState());
-    fprintf(stderr, "Prog:   %7lld bytes (peak=%lld)\n",
-            mc.HeapGrowth(), mc.PeakHeapGrowth());
+    re2::internal::FPrintF(stderr, "Prog:   %7d bytes (peak=%d)\n",
+                  mc.HeapGrowth(), mc.PeakHeapGrowth());
     mc.Reset();
 
-    StringPiece sp[4];
-    RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 4));
-    fprintf(stderr, "Search: %7lld bytes (peak=%lld)\n",
-            mc.HeapGrowth(), mc.PeakHeapGrowth());
+    re2::StringView sp[4];
+    RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored,
+                                   Prog::kFullMatch, sp, 4));
+    re2::internal::FPrintF(stderr, "Search: %7d bytes (peak=%d)\n",
+                  mc.HeapGrowth(), mc.PeakHeapGrowth());
     delete prog;
     re->Decref();
   }
@@ -85,22 +83,22 @@ void MemoryUsage() {
     MallocCounter mc(MallocCounter::THIS_THREAD_ONLY);
 
     PCRE re(regexp, PCRE::UTF8);
-    fprintf(stderr, "RE:     %7lld bytes (peak=%lld)\n",
-            mc.HeapGrowth(), mc.PeakHeapGrowth());
+    re2::internal::FPrintF(stderr, "RE:     %7d bytes (peak=%d)\n",
+                  mc.HeapGrowth(), mc.PeakHeapGrowth());
     PCRE::FullMatch(text, re);
-    fprintf(stderr, "RE:     %7lld bytes (peak=%lld)\n",
-            mc.HeapGrowth(), mc.PeakHeapGrowth());
+    re2::internal::FPrintF(stderr, "RE:     %7d bytes (peak=%d)\n",
+                  mc.HeapGrowth(), mc.PeakHeapGrowth());
   }
 
   {
     MallocCounter mc(MallocCounter::THIS_THREAD_ONLY);
 
     PCRE* re = new PCRE(regexp, PCRE::UTF8);
-    fprintf(stderr, "PCRE*:  %7lld bytes (peak=%lld)\n",
-            mc.HeapGrowth(), mc.PeakHeapGrowth());
+    re2::internal::FPrintF(stderr, "PCRE*:  %7d bytes (peak=%d)\n",
+                  mc.HeapGrowth(), mc.PeakHeapGrowth());
     PCRE::FullMatch(text, *re);
-    fprintf(stderr, "PCRE*:  %7lld bytes (peak=%lld)\n",
-            mc.HeapGrowth(), mc.PeakHeapGrowth());
+    re2::internal::FPrintF(stderr, "PCRE*:  %7d bytes (peak=%d)\n",
+                  mc.HeapGrowth(), mc.PeakHeapGrowth());
     delete re;
   }
 
@@ -108,15 +106,15 @@ void MemoryUsage() {
     MallocCounter mc(MallocCounter::THIS_THREAD_ONLY);
 
     RE2 re(regexp);
-    fprintf(stderr, "RE2:    %7lld bytes (peak=%lld)\n",
-            mc.HeapGrowth(), mc.PeakHeapGrowth());
+    re2::internal::FPrintF(stderr, "RE2:    %7d bytes (peak=%d)\n",
+                  mc.HeapGrowth(), mc.PeakHeapGrowth());
     RE2::FullMatch(text, re);
-    fprintf(stderr, "RE2:    %7lld bytes (peak=%lld)\n",
-            mc.HeapGrowth(), mc.PeakHeapGrowth());
+    re2::internal::FPrintF(stderr, "RE2:    %7d bytes (peak=%d)\n",
+                  mc.HeapGrowth(), mc.PeakHeapGrowth());
   }
 
-  fprintf(stderr, "sizeof: PCRE=%zd RE2=%zd Prog=%zd Inst=%zd\n",
-          sizeof(PCRE), sizeof(RE2), sizeof(Prog), sizeof(Prog::Inst));
+  re2::internal::FPrintF(stderr, "sizeof: PCRE=%d RE2=%d Prog=%d Inst=%d\n",
+                sizeof(PCRE), sizeof(RE2), sizeof(Prog), sizeof(Prog::Inst));
 }
 
 int NumCPUs() {
@@ -128,7 +126,7 @@ int NumCPUs() {
 // and not interesting.
 
 typedef void SearchImpl(benchmark::State& state, const char* regexp,
-                        const StringPiece& text, Prog::Anchor anchor,
+                        re2::StringView text, Prog::Anchor anchor,
                         bool expect_match);
 
 SearchImpl SearchDFA, SearchNFA, SearchOnePass, SearchBitState, SearchPCRE,
@@ -136,7 +134,7 @@ SearchImpl SearchDFA, SearchNFA, SearchOnePass, SearchBitState, SearchPCRE,
     SearchCachedBitState, SearchCachedPCRE, SearchCachedRE2;
 
 typedef void ParseImpl(benchmark::State& state, const char* regexp,
-                       const StringPiece& text);
+                       re2::StringView text);
 
 ParseImpl Parse1NFA, Parse1OnePass, Parse1BitState, Parse1PCRE, Parse1RE2,
     Parse1Backtrack, Parse1CachedNFA, Parse1CachedOnePass, Parse1CachedBitState,
@@ -154,9 +152,9 @@ ParseImpl SearchParse1CachedPCRE, SearchParse1CachedRE2;
 
 // Generate random text that won't contain the search string,
 // to test worst-case search behavior.
-std::string RandomText(int64_t nbytes) {
-  static const std::string* const text = []() {
-    std::string* text = new std::string;
+re2::String RandomText(int64_t nbytes) {
+  static const re2::String* const text = []() {
+    re2::String* text = new re2::String;
     srand(1);
     text->resize(16<<20);
     for (int64_t i = 0; i < 16<<20; i++) {
@@ -169,14 +167,14 @@ std::string RandomText(int64_t nbytes) {
     }
     return text;
   }();
-  RE2_CHECK_LE(nbytes, 16 << 20);
+  RE2_CHECK_LE(nbytes, 16<<20);
   return text->substr(0, nbytes);
 }
 
 // Makes text of size nbytes, then calls run to search
 // the text for regexp iters times.
 void Search(benchmark::State& state, const char* regexp, SearchImpl* search) {
-  std::string s = RandomText(state.range(0));
+  re2::String s = RandomText(state.range(0));
   search(state, regexp, s, Prog::kUnanchored, false);
   state.SetBytesProcessed(state.iterations() * state.range(0));
 }
@@ -290,10 +288,10 @@ BENCHMARK_RANGE(Search_Parens_CachedPCRE,    8, 8)->ThreadRange(1, NumCPUs());
 BENCHMARK_RANGE(Search_Parens_CachedRE2,     8, 16<<20)->ThreadRange(1, NumCPUs());
 
 void SearchBigFixed(benchmark::State& state, SearchImpl* search) {
-  std::string s;
+  re2::String s;
   s.append(state.range(0)/2, 'x');
-  std::string regexp = "^" + s + ".*$";
-  std::string t = RandomText(state.range(0)/2);
+  re2::String regexp = "^" + s + ".*$";
+  re2::String t = RandomText(state.range(0)/2);
   s += t;
   search(state, regexp.c_str(), s, Prog::kUnanchored, true);
   state.SetBytesProcessed(state.iterations() * state.range(0));
@@ -314,12 +312,12 @@ BENCHMARK_RANGE(Search_BigFixed_CachedRE2,     8, 1<<20)->ThreadRange(1, NumCPUs
 // Benchmark: FindAndConsume
 
 void FindAndConsume(benchmark::State& state) {
-  std::string s = RandomText(state.range(0));
+  re2::String s = RandomText(state.range(0));
   s.append("Hello World");
   RE2 re("((Hello World))");
   for (auto _ : state) {
-    StringPiece t = s;
-    StringPiece u;
+    re2::StringView t = s;
+    re2::StringView u;
     RE2_CHECK(RE2::FindAndConsume(&t, re, &u));
     RE2_CHECK_EQ(u, "Hello World");
   }
@@ -332,7 +330,7 @@ BENCHMARK_RANGE(FindAndConsume, 8, 16<<20)->ThreadRange(1, NumCPUs());
 
 void SearchSuccess(benchmark::State& state, const char* regexp,
                    SearchImpl* search) {
-  std::string s = RandomText(state.range(0));
+  re2::String s = RandomText(state.range(0));
   search(state, regexp, s, Prog::kAnchored, true);
   state.SetBytesProcessed(state.iterations() * state.range(0));
 }
@@ -402,7 +400,7 @@ BENCHMARK_RANGE(Search_Success1_CachedBitState, 8, 2<<20)->ThreadRange(1, NumCPU
 // Note that OnePass doesn't implement it!
 
 void SearchAltMatch(benchmark::State& state, SearchImpl* search) {
-  std::string s = RandomText(state.range(0));
+  re2::String s = RandomText(state.range(0));
   search(state, "\\C*", s, Prog::kAnchored, true);
   state.SetBytesProcessed(state.iterations() * state.range(0));
 }
@@ -442,7 +440,7 @@ BENCHMARK_RANGE(Search_AltMatch_CachedRE2,      8, 16<<20)->ThreadRange(1, NumCP
 // Benchmark: use regexp to find phone number.
 
 void SearchDigits(benchmark::State& state, SearchImpl* search) {
-  StringPiece s("650-253-0001");
+  re2::StringView s("650-253-0001");
   search(state, "([0-9]+)-([0-9]+)-([0-9]+)", s, Prog::kAnchored, true);
   state.SetItemsProcessed(state.iterations());
 }
@@ -467,7 +465,7 @@ BENCHMARK(Search_Digits_BitState)->ThreadRange(1, NumCPUs());
 
 void Parse3Digits(benchmark::State& state,
                   void (*parse3)(benchmark::State&, const char*,
-                                 const StringPiece&)) {
+                                 re2::StringView)) {
   parse3(state, "([0-9]+)-([0-9]+)-([0-9]+)", "650-253-0001");
   state.SetItemsProcessed(state.iterations());
 }
@@ -506,7 +504,7 @@ BENCHMARK(Parse_CachedDigits_BitState)->ThreadRange(1, NumCPUs());
 
 void Parse3DigitDs(benchmark::State& state,
                    void (*parse3)(benchmark::State&, const char*,
-                                  const StringPiece&)) {
+                                  re2::StringView)) {
   parse3(state, "(\\d+)-(\\d+)-(\\d+)", "650-253-0001");
   state.SetItemsProcessed(state.iterations());
 }
@@ -547,7 +545,7 @@ BENCHMARK(Parse_CachedDigitDs_BitState)->ThreadRange(1, NumCPUs());
 
 void Parse1Split(benchmark::State& state,
                  void (*parse1)(benchmark::State&, const char*,
-                                const StringPiece&)) {
+                                re2::StringView)) {
   parse1(state, "[0-9]+-(.*)", "650-253-0001");
   state.SetItemsProcessed(state.iterations());
 }
@@ -584,7 +582,7 @@ BENCHMARK(Parse_CachedSplit_BitState)->ThreadRange(1, NumCPUs());
 
 void Parse1SplitHard(benchmark::State& state,
                      void (*run)(benchmark::State&, const char*,
-                                 const StringPiece&)) {
+                                 re2::StringView)) {
   run(state, "[0-9]+.(.*)", "650-253-0001");
   state.SetItemsProcessed(state.iterations());
 }
@@ -619,8 +617,8 @@ BENCHMARK(Parse_CachedSplitHard_Backtrack)->ThreadRange(1, NumCPUs());
 
 void Parse1SplitBig1(benchmark::State& state,
                      void (*run)(benchmark::State&, const char*,
-                                 const StringPiece&)) {
-  std::string s;
+                                 re2::StringView)) {
+  re2::String s;
   s.append(100000, 'x');
   s.append("650-253-0001");
   run(state, "[0-9]+.(.*)", s);
@@ -639,8 +637,8 @@ BENCHMARK(Parse_CachedSplitBig1_RE2)->ThreadRange(1, NumCPUs());
 
 void Parse1SplitBig2(benchmark::State& state,
                      void (*run)(benchmark::State&, const char*,
-                                 const StringPiece&)) {
-  std::string s;
+                                 re2::StringView)) {
+  re2::String s;
   s.append("650-253-");
   s.append(100000, '0');
   run(state, "[0-9]+.(.*)", s);
@@ -658,7 +656,7 @@ BENCHMARK(Parse_CachedSplitBig2_RE2)->ThreadRange(1, NumCPUs());
 // Benchmark: measure time required to parse (but not execute)
 // a simple regular expression.
 
-void ParseRegexp(benchmark::State& state, const std::string& regexp) {
+void ParseRegexp(benchmark::State& state, const re2::String& regexp) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
@@ -666,7 +664,7 @@ void ParseRegexp(benchmark::State& state, const std::string& regexp) {
   }
 }
 
-void SimplifyRegexp(benchmark::State& state, const std::string& regexp) {
+void SimplifyRegexp(benchmark::State& state, const re2::String& regexp) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
@@ -677,7 +675,7 @@ void SimplifyRegexp(benchmark::State& state, const std::string& regexp) {
   }
 }
 
-void NullWalkRegexp(benchmark::State& state, const std::string& regexp) {
+void NullWalkRegexp(benchmark::State& state, const re2::String& regexp) {
   Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
   RE2_CHECK(re);
   for (auto _ : state) {
@@ -686,7 +684,7 @@ void NullWalkRegexp(benchmark::State& state, const std::string& regexp) {
   re->Decref();
 }
 
-void SimplifyCompileRegexp(benchmark::State& state, const std::string& regexp) {
+void SimplifyCompileRegexp(benchmark::State& state, const re2::String& regexp) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
@@ -700,7 +698,7 @@ void SimplifyCompileRegexp(benchmark::State& state, const std::string& regexp) {
   }
 }
 
-void CompileRegexp(benchmark::State& state, const std::string& regexp) {
+void CompileRegexp(benchmark::State& state, const re2::String& regexp) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
@@ -711,7 +709,7 @@ void CompileRegexp(benchmark::State& state, const std::string& regexp) {
   }
 }
 
-void CompileToProg(benchmark::State& state, const std::string& regexp) {
+void CompileToProg(benchmark::State& state, const re2::String& regexp) {
   Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
   RE2_CHECK(re);
   for (auto _ : state) {
@@ -722,7 +720,7 @@ void CompileToProg(benchmark::State& state, const std::string& regexp) {
   re->Decref();
 }
 
-void CompileByteMap(benchmark::State& state, const std::string& regexp) {
+void CompileByteMap(benchmark::State& state, const re2::String& regexp) {
   Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
   RE2_CHECK(re);
   Prog* prog = re->CompileToProg(0);
@@ -734,42 +732,42 @@ void CompileByteMap(benchmark::State& state, const std::string& regexp) {
   re->Decref();
 }
 
-void CompilePCRE(benchmark::State& state, const std::string& regexp) {
+void CompilePCRE(benchmark::State& state, const re2::String& regexp) {
   for (auto _ : state) {
     PCRE re(regexp, PCRE::UTF8);
     RE2_CHECK_EQ(re.error(), "");
   }
 }
 
-void CompileRE2(benchmark::State& state, const std::string& regexp) {
+void CompileRE2(benchmark::State& state, const re2::String& regexp) {
   for (auto _ : state) {
     RE2 re(regexp);
     RE2_CHECK_EQ(re.error(), "");
   }
 }
 
-void RunBuild(benchmark::State& state, const std::string& regexp,
-              void (*run)(benchmark::State&, const std::string&)) {
+void RunBuild(benchmark::State& state, const re2::String& regexp,
+              void (*run)(benchmark::State&, const re2::String&)) {
   run(state, regexp);
   state.SetItemsProcessed(state.iterations());
 }
 
 }  // namespace re2
 
-DEFINE_FLAG(std::string, compile_regexp, "(.*)-(\\d+)-of-(\\d+)",
-            "regexp for compile benchmarks");
+RE2_FLAG(re2::String, compile_regexp, "(.*)-(\\d+)-of-(\\d+)",
+          "regexp for compile benchmarks");
 
 namespace re2 {
 
-void BM_PCRE_Compile(benchmark::State& state)             { RunBuild(state, GetFlag(FLAGS_compile_regexp), CompilePCRE); }
-void BM_Regexp_Parse(benchmark::State& state)             { RunBuild(state, GetFlag(FLAGS_compile_regexp), ParseRegexp); }
-void BM_Regexp_Simplify(benchmark::State& state)          { RunBuild(state, GetFlag(FLAGS_compile_regexp), SimplifyRegexp); }
-void BM_CompileToProg(benchmark::State& state)            { RunBuild(state, GetFlag(FLAGS_compile_regexp), CompileToProg); }
-void BM_CompileByteMap(benchmark::State& state)           { RunBuild(state, GetFlag(FLAGS_compile_regexp), CompileByteMap); }
-void BM_Regexp_Compile(benchmark::State& state)           { RunBuild(state, GetFlag(FLAGS_compile_regexp), CompileRegexp); }
-void BM_Regexp_SimplifyCompile(benchmark::State& state)   { RunBuild(state, GetFlag(FLAGS_compile_regexp), SimplifyCompileRegexp); }
-void BM_Regexp_NullWalk(benchmark::State& state)          { RunBuild(state, GetFlag(FLAGS_compile_regexp), NullWalkRegexp); }
-void BM_RE2_Compile(benchmark::State& state)              { RunBuild(state, GetFlag(FLAGS_compile_regexp), CompileRE2); }
+void BM_PCRE_Compile(benchmark::State& state)             { RunBuild(state, re2::internal::GetFlag(FLAGS_compile_regexp), CompilePCRE); }
+void BM_Regexp_Parse(benchmark::State& state)             { RunBuild(state, re2::internal::GetFlag(FLAGS_compile_regexp), ParseRegexp); }
+void BM_Regexp_Simplify(benchmark::State& state)          { RunBuild(state, re2::internal::GetFlag(FLAGS_compile_regexp), SimplifyRegexp); }
+void BM_CompileToProg(benchmark::State& state)            { RunBuild(state, re2::internal::GetFlag(FLAGS_compile_regexp), CompileToProg); }
+void BM_CompileByteMap(benchmark::State& state)           { RunBuild(state, re2::internal::GetFlag(FLAGS_compile_regexp), CompileByteMap); }
+void BM_Regexp_Compile(benchmark::State& state)           { RunBuild(state, re2::internal::GetFlag(FLAGS_compile_regexp), CompileRegexp); }
+void BM_Regexp_SimplifyCompile(benchmark::State& state)   { RunBuild(state, re2::internal::GetFlag(FLAGS_compile_regexp), SimplifyCompileRegexp); }
+void BM_Regexp_NullWalk(benchmark::State& state)          { RunBuild(state, re2::internal::GetFlag(FLAGS_compile_regexp), NullWalkRegexp); }
+void BM_RE2_Compile(benchmark::State& state)              { RunBuild(state, re2::internal::GetFlag(FLAGS_compile_regexp), CompileRE2); }
 
 #ifdef USEPCRE
 BENCHMARK(BM_PCRE_Compile)->ThreadRange(1, NumCPUs());
@@ -786,7 +784,7 @@ BENCHMARK(BM_RE2_Compile)->ThreadRange(1, NumCPUs());
 // Makes text of size nbytes, then calls run to search
 // the text for regexp iters times.
 void SearchPhone(benchmark::State& state, ParseImpl* search) {
-  std::string s = RandomText(state.range(0));
+  re2::String s = RandomText(state.range(0));
   s.append("(650) 253-0001");
   search(state, "(\\d{3}-|\\(\\d{3}\\)\\s+)(\\d{3}-\\d{4})", s);
   state.SetBytesProcessed(state.iterations() * state.range(0));
@@ -808,8 +806,8 @@ BENCHMARK_RANGE(SearchPhone_CachedRE2, 8, 16<<20)->ThreadRange(1, NumCPUs());
 /*
 TODO(rsc): Make this work again.
 void CacheFill(int iters, int n, SearchImpl *srch) {
-  std::string s = DeBruijnString(n+1);
-  std::string t;
+  re2::String s = DeBruijnString(n+1);
+  re2::String t;
   for (int i = n+1; i < 20; i++) {
     t = s + s;
     using std::swap;
@@ -859,7 +857,7 @@ DO24(MY_BENCHMARK_WITH_ARG, CacheFillDFA)
 // Anchored says whether to run an anchored search.
 
 void SearchDFA(benchmark::State& state, const char* regexp,
-               const StringPiece& text, Prog::Anchor anchor,
+               re2::StringView text, Prog::Anchor anchor,
                bool expect_match) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
@@ -867,9 +865,9 @@ void SearchDFA(benchmark::State& state, const char* regexp,
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
     bool failed = false;
-    RE2_CHECK_EQ(prog->SearchDFA(text, StringPiece(), anchor, Prog::kFirstMatch,
-                                 NULL, &failed, NULL),
-                 expect_match);
+    RE2_CHECK_EQ(prog->SearchDFA(text, re2::StringView(), anchor,
+                                  Prog::kFirstMatch, NULL, &failed, NULL),
+                  expect_match);
     RE2_CHECK(!failed);
     delete prog;
     re->Decref();
@@ -877,23 +875,23 @@ void SearchDFA(benchmark::State& state, const char* regexp,
 }
 
 void SearchNFA(benchmark::State& state, const char* regexp,
-               const StringPiece& text, Prog::Anchor anchor,
+               re2::StringView text, Prog::Anchor anchor,
                bool expect_match) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
-    RE2_CHECK_EQ(prog->SearchNFA(text, StringPiece(), anchor, Prog::kFirstMatch,
-                                 NULL, 0),
-                 expect_match);
+    RE2_CHECK_EQ(prog->SearchNFA(text, re2::StringView(), anchor,
+                                  Prog::kFirstMatch, NULL, 0),
+                  expect_match);
     delete prog;
     re->Decref();
   }
 }
 
 void SearchOnePass(benchmark::State& state, const char* regexp,
-                   const StringPiece& text, Prog::Anchor anchor,
+                   re2::StringView text, Prog::Anchor anchor,
                    bool expect_match) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
@@ -901,15 +899,16 @@ void SearchOnePass(benchmark::State& state, const char* regexp,
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
     RE2_CHECK(prog->IsOnePass());
-    RE2_CHECK_EQ(prog->SearchOnePass(text, text, anchor, Prog::kFirstMatch, NULL, 0),
-                 expect_match);
+    RE2_CHECK_EQ(
+        prog->SearchOnePass(text, text, anchor, Prog::kFirstMatch, NULL, 0),
+        expect_match);
     delete prog;
     re->Decref();
   }
 }
 
 void SearchBitState(benchmark::State& state, const char* regexp,
-                    const StringPiece& text, Prog::Anchor anchor,
+                    re2::StringView text, Prog::Anchor anchor,
                     bool expect_match) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
@@ -917,36 +916,39 @@ void SearchBitState(benchmark::State& state, const char* regexp,
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
     RE2_CHECK(prog->CanBitState());
-    RE2_CHECK_EQ(prog->SearchBitState(text, text, anchor, Prog::kFirstMatch, NULL, 0),
-                 expect_match);
+    RE2_CHECK_EQ(
+        prog->SearchBitState(text, text, anchor, Prog::kFirstMatch, NULL, 0),
+        expect_match);
     delete prog;
     re->Decref();
   }
 }
 
 void SearchPCRE(benchmark::State& state, const char* regexp,
-                const StringPiece& text, Prog::Anchor anchor,
+                re2::StringView text, Prog::Anchor anchor,
                 bool expect_match) {
   for (auto _ : state) {
     PCRE re(regexp, PCRE::UTF8);
     RE2_CHECK_EQ(re.error(), "");
-    if (anchor == Prog::kAnchored)
+    if (anchor == Prog::kAnchored) {
       RE2_CHECK_EQ(PCRE::FullMatch(text, re), expect_match);
-    else
+    } else {
       RE2_CHECK_EQ(PCRE::PartialMatch(text, re), expect_match);
+    }
   }
 }
 
 void SearchRE2(benchmark::State& state, const char* regexp,
-               const StringPiece& text, Prog::Anchor anchor,
+               re2::StringView text, Prog::Anchor anchor,
                bool expect_match) {
   for (auto _ : state) {
     RE2 re(regexp);
     RE2_CHECK_EQ(re.error(), "");
-    if (anchor == Prog::kAnchored)
+    if (anchor == Prog::kAnchored) {
       RE2_CHECK_EQ(RE2::FullMatch(text, re), expect_match);
-    else
+    } else {
       RE2_CHECK_EQ(RE2::PartialMatch(text, re), expect_match);
+    }
   }
 }
 
@@ -955,9 +957,9 @@ void SearchRE2(benchmark::State& state, const char* regexp,
 // search time without the per-regexp overhead.
 
 Prog* GetCachedProg(const char* regexp) {
-  static auto& mutex = *new Mutex;
-  MutexLock lock(&mutex);
-  static auto& cache = *new std::unordered_map<std::string, Prog*>;
+  static auto& mutex = *new re2::internal::Mutex;
+  re2::internal::MutexLock lock(mutex);
+  static auto& cache = *new re2::internal::flat_hash_map<re2::String, Prog*>;
   Prog* prog = cache[regexp];
   if (prog == NULL) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
@@ -973,9 +975,9 @@ Prog* GetCachedProg(const char* regexp) {
 }
 
 PCRE* GetCachedPCRE(const char* regexp) {
-  static auto& mutex = *new Mutex;
-  MutexLock lock(&mutex);
-  static auto& cache = *new std::unordered_map<std::string, PCRE*>;
+  static auto& mutex = *new re2::internal::Mutex;
+  re2::internal::MutexLock lock(mutex);
+  static auto& cache = *new re2::internal::flat_hash_map<re2::String, PCRE*>;
   PCRE* re = cache[regexp];
   if (re == NULL) {
     re = new PCRE(regexp, PCRE::UTF8);
@@ -986,9 +988,9 @@ PCRE* GetCachedPCRE(const char* regexp) {
 }
 
 RE2* GetCachedRE2(const char* regexp) {
-  static auto& mutex = *new Mutex;
-  MutexLock lock(&mutex);
-  static auto& cache = *new std::unordered_map<std::string, RE2*>;
+  static auto& mutex = *new re2::internal::Mutex;
+  re2::internal::MutexLock lock(mutex);
+  static auto& cache = *new re2::internal::flat_hash_map<re2::String, RE2*>;
   RE2* re = cache[regexp];
   if (re == NULL) {
     re = new RE2(regexp);
@@ -999,72 +1001,76 @@ RE2* GetCachedRE2(const char* regexp) {
 }
 
 void SearchCachedDFA(benchmark::State& state, const char* regexp,
-                     const StringPiece& text, Prog::Anchor anchor,
+                     re2::StringView text, Prog::Anchor anchor,
                      bool expect_match) {
   Prog* prog = GetCachedProg(regexp);
   for (auto _ : state) {
     bool failed = false;
-    RE2_CHECK_EQ(prog->SearchDFA(text, StringPiece(), anchor, Prog::kFirstMatch,
-                                 NULL, &failed, NULL),
-                 expect_match);
+    RE2_CHECK_EQ(prog->SearchDFA(text, re2::StringView(), anchor,
+                             Prog::kFirstMatch, NULL, &failed, NULL),
+             expect_match);
     RE2_CHECK(!failed);
   }
 }
 
 void SearchCachedNFA(benchmark::State& state, const char* regexp,
-                     const StringPiece& text, Prog::Anchor anchor,
+                     re2::StringView text, Prog::Anchor anchor,
                      bool expect_match) {
   Prog* prog = GetCachedProg(regexp);
   for (auto _ : state) {
-    RE2_CHECK_EQ(prog->SearchNFA(text, StringPiece(), anchor, Prog::kFirstMatch,
-                                 NULL, 0),
-                 expect_match);
+    RE2_CHECK_EQ(prog->SearchNFA(text, re2::StringView(), anchor,
+                             Prog::kFirstMatch, NULL, 0),
+             expect_match);
   }
 }
 
 void SearchCachedOnePass(benchmark::State& state, const char* regexp,
-                         const StringPiece& text, Prog::Anchor anchor,
+                         re2::StringView text, Prog::Anchor anchor,
                          bool expect_match) {
   Prog* prog = GetCachedProg(regexp);
   RE2_CHECK(prog->IsOnePass());
   for (auto _ : state) {
-    RE2_CHECK_EQ(prog->SearchOnePass(text, text, anchor, Prog::kFirstMatch, NULL, 0),
-                 expect_match);
+    RE2_CHECK_EQ(
+        prog->SearchOnePass(text, text, anchor, Prog::kFirstMatch, NULL, 0),
+        expect_match);
   }
 }
 
 void SearchCachedBitState(benchmark::State& state, const char* regexp,
-                          const StringPiece& text, Prog::Anchor anchor,
+                          re2::StringView text, Prog::Anchor anchor,
                           bool expect_match) {
   Prog* prog = GetCachedProg(regexp);
   RE2_CHECK(prog->CanBitState());
   for (auto _ : state) {
-    RE2_CHECK_EQ(prog->SearchBitState(text, text, anchor, Prog::kFirstMatch, NULL, 0),
-                 expect_match);
+    RE2_CHECK_EQ(
+        prog->SearchBitState(text, text, anchor, Prog::kFirstMatch, NULL, 0),
+        expect_match);
   }
 }
 
 void SearchCachedPCRE(benchmark::State& state, const char* regexp,
-                      const StringPiece& text, Prog::Anchor anchor,
+                      re2::StringView text, Prog::Anchor anchor,
                       bool expect_match) {
   PCRE& re = *GetCachedPCRE(regexp);
   for (auto _ : state) {
-    if (anchor == Prog::kAnchored)
+    if (anchor == Prog::kAnchored) {
       RE2_CHECK_EQ(PCRE::FullMatch(text, re), expect_match);
-    else
+    } else {
       RE2_CHECK_EQ(PCRE::PartialMatch(text, re), expect_match);
+    }
   }
 }
 
 void SearchCachedRE2(benchmark::State& state, const char* regexp,
-                     const StringPiece& text, Prog::Anchor anchor,
+                     re2::StringView text, Prog::Anchor anchor,
                      bool expect_match) {
   RE2& re = *GetCachedRE2(regexp);
   for (auto _ : state) {
-    if (anchor == Prog::kAnchored)
+    if (anchor == Prog::kAnchored) {
       RE2_CHECK_EQ(RE2::FullMatch(text, re), expect_match);
-    else
+    } else {
       RE2_CHECK_EQ(RE2::PartialMatch(text, re), expect_match);
+    }
   }
 }
 
@@ -1072,136 +1078,142 @@ void SearchCachedRE2(benchmark::State& state, const char* regexp,
 // extracting three submatches.  Expects match always.
 
 void Parse3NFA(benchmark::State& state, const char* regexp,
-               const StringPiece& text) {
+               re2::StringView text) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
-    StringPiece sp[4];  // 4 because sp[0] is whole match.
-    RE2_CHECK(prog->SearchNFA(text, StringPiece(), Prog::kAnchored,
-                              Prog::kFullMatch, sp, 4));
+    re2::StringView sp[4];  // 4 because sp[0] is whole match.
+    RE2_CHECK(prog->SearchNFA(text, re2::StringView(), Prog::kAnchored,
+                          Prog::kFullMatch, sp, 4));
     delete prog;
     re->Decref();
   }
 }
 
 void Parse3OnePass(benchmark::State& state, const char* regexp,
-                   const StringPiece& text) {
+                   re2::StringView text) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
     RE2_CHECK(prog->IsOnePass());
-    StringPiece sp[4];  // 4 because sp[0] is whole match.
-    RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 4));
+    re2::StringView sp[4];  // 4 because sp[0] is whole match.
+    RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored,
+                                   Prog::kFullMatch, sp, 4));
     delete prog;
     re->Decref();
   }
 }
 
 void Parse3BitState(benchmark::State& state, const char* regexp,
-                    const StringPiece& text) {
+                    re2::StringView text) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
     RE2_CHECK(prog->CanBitState());
-    StringPiece sp[4];  // 4 because sp[0] is whole match.
-    RE2_CHECK(prog->SearchBitState(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 4));
+    re2::StringView sp[4];  // 4 because sp[0] is whole match.
+    RE2_CHECK(prog->SearchBitState(text, text, Prog::kAnchored,
+                                    Prog::kFullMatch, sp, 4));
     delete prog;
     re->Decref();
   }
 }
 
 void Parse3Backtrack(benchmark::State& state, const char* regexp,
-                     const StringPiece& text) {
+                     re2::StringView text) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
-    StringPiece sp[4];  // 4 because sp[0] is whole match.
-    RE2_CHECK(prog->UnsafeSearchBacktrack(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 4));
+    re2::StringView sp[4];  // 4 because sp[0] is whole match.
+    RE2_CHECK(prog->UnsafeSearchBacktrack(text, text, Prog::kAnchored,
+                                           Prog::kFullMatch, sp, 4));
     delete prog;
     re->Decref();
   }
 }
 
 void Parse3PCRE(benchmark::State& state, const char* regexp,
-                const StringPiece& text) {
+                re2::StringView text) {
   for (auto _ : state) {
     PCRE re(regexp, PCRE::UTF8);
     RE2_CHECK_EQ(re.error(), "");
-    StringPiece sp1, sp2, sp3;
+    re2::StringView sp1, sp2, sp3;
     RE2_CHECK(PCRE::FullMatch(text, re, &sp1, &sp2, &sp3));
   }
 }
 
 void Parse3RE2(benchmark::State& state, const char* regexp,
-               const StringPiece& text) {
+               re2::StringView text) {
   for (auto _ : state) {
     RE2 re(regexp);
     RE2_CHECK_EQ(re.error(), "");
-    StringPiece sp1, sp2, sp3;
+    re2::StringView sp1, sp2, sp3;
     RE2_CHECK(RE2::FullMatch(text, re, &sp1, &sp2, &sp3));
   }
 }
 
 void Parse3CachedNFA(benchmark::State& state, const char* regexp,
-                     const StringPiece& text) {
+                     re2::StringView text) {
   Prog* prog = GetCachedProg(regexp);
-  StringPiece sp[4];  // 4 because sp[0] is whole match.
+  re2::StringView sp[4];  // 4 because sp[0] is whole match.
   for (auto _ : state) {
-    RE2_CHECK(prog->SearchNFA(text, StringPiece(), Prog::kAnchored,
-                              Prog::kFullMatch, sp, 4));
+    RE2_CHECK(prog->SearchNFA(text, re2::StringView(), Prog::kAnchored,
+                          Prog::kFullMatch, sp, 4));
   }
 }
 
 void Parse3CachedOnePass(benchmark::State& state, const char* regexp,
-                         const StringPiece& text) {
+                         re2::StringView text) {
   Prog* prog = GetCachedProg(regexp);
   RE2_CHECK(prog->IsOnePass());
-  StringPiece sp[4];  // 4 because sp[0] is whole match.
+  re2::StringView sp[4];  // 4 because sp[0] is whole match.
   for (auto _ : state) {
-    RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 4));
+    RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored,
+                                   Prog::kFullMatch, sp, 4));
   }
 }
 
 void Parse3CachedBitState(benchmark::State& state, const char* regexp,
-                          const StringPiece& text) {
+                          re2::StringView text) {
   Prog* prog = GetCachedProg(regexp);
   RE2_CHECK(prog->CanBitState());
-  StringPiece sp[4];  // 4 because sp[0] is whole match.
+  re2::StringView sp[4];  // 4 because sp[0] is whole match.
   for (auto _ : state) {
-    RE2_CHECK(prog->SearchBitState(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 4));
+    RE2_CHECK(prog->SearchBitState(text, text, Prog::kAnchored,
+                                    Prog::kFullMatch, sp, 4));
   }
 }
 
 void Parse3CachedBacktrack(benchmark::State& state, const char* regexp,
-                           const StringPiece& text) {
+                           re2::StringView text) {
   Prog* prog = GetCachedProg(regexp);
-  StringPiece sp[4];  // 4 because sp[0] is whole match.
+  re2::StringView sp[4];  // 4 because sp[0] is whole match.
   for (auto _ : state) {
-    RE2_CHECK(prog->UnsafeSearchBacktrack(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 4));
+    RE2_CHECK(prog->UnsafeSearchBacktrack(text, text, Prog::kAnchored,
+                                           Prog::kFullMatch, sp, 4));
   }
 }
 
 void Parse3CachedPCRE(benchmark::State& state, const char* regexp,
-                      const StringPiece& text) {
+                      re2::StringView text) {
   PCRE& re = *GetCachedPCRE(regexp);
-  StringPiece sp1, sp2, sp3;
+  re2::StringView sp1, sp2, sp3;
   for (auto _ : state) {
     RE2_CHECK(PCRE::FullMatch(text, re, &sp1, &sp2, &sp3));
   }
 }
 
 void Parse3CachedRE2(benchmark::State& state, const char* regexp,
-                     const StringPiece& text) {
+                     re2::StringView text) {
   RE2& re = *GetCachedRE2(regexp);
-  StringPiece sp1, sp2, sp3;
+  re2::StringView sp1, sp2, sp3;
   for (auto _ : state) {
     RE2_CHECK(RE2::FullMatch(text, re, &sp1, &sp2, &sp3));
   }
@@ -1211,159 +1223,164 @@ void Parse3CachedRE2(benchmark::State& state, const char* regexp,
 // extracting three submatches.  Expects match always.
 
 void Parse1NFA(benchmark::State& state, const char* regexp,
-               const StringPiece& text) {
+               re2::StringView text) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
-    StringPiece sp[2];  // 2 because sp[0] is whole match.
-    RE2_CHECK(prog->SearchNFA(text, StringPiece(), Prog::kAnchored,
-                              Prog::kFullMatch, sp, 2));
+    re2::StringView sp[2];  // 2 because sp[0] is whole match.
+    RE2_CHECK(prog->SearchNFA(text, re2::StringView(), Prog::kAnchored,
+                               Prog::kFullMatch, sp, 2));
     delete prog;
     re->Decref();
   }
 }
 
 void Parse1OnePass(benchmark::State& state, const char* regexp,
-                   const StringPiece& text) {
+                   re2::StringView text) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
     RE2_CHECK(prog->IsOnePass());
-    StringPiece sp[2];  // 2 because sp[0] is whole match.
-    RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 2));
+    re2::StringView sp[2];  // 2 because sp[0] is whole match.
+    RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored,
+                                   Prog::kFullMatch, sp, 2));
     delete prog;
     re->Decref();
   }
 }
 
 void Parse1BitState(benchmark::State& state, const char* regexp,
-                    const StringPiece& text) {
+                    re2::StringView text) {
   for (auto _ : state) {
     Regexp* re = Regexp::Parse(regexp, Regexp::LikePerl, NULL);
     RE2_CHECK(re);
     Prog* prog = re->CompileToProg(0);
     RE2_CHECK(prog);
     RE2_CHECK(prog->CanBitState());
-    StringPiece sp[2];  // 2 because sp[0] is whole match.
-    RE2_CHECK(prog->SearchBitState(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 2));
+    re2::StringView sp[2];  // 2 because sp[0] is whole match.
+    RE2_CHECK(prog->SearchBitState(text, text, Prog::kAnchored,
+                                    Prog::kFullMatch, sp, 2));
     delete prog;
     re->Decref();
   }
 }
 
 void Parse1PCRE(benchmark::State& state, const char* regexp,
-                const StringPiece& text) {
+                re2::StringView text) {
   for (auto _ : state) {
     PCRE re(regexp, PCRE::UTF8);
     RE2_CHECK_EQ(re.error(), "");
-    StringPiece sp1;
+    re2::StringView sp1;
     RE2_CHECK(PCRE::FullMatch(text, re, &sp1));
   }
 }
 
 void Parse1RE2(benchmark::State& state, const char* regexp,
-               const StringPiece& text) {
+               re2::StringView text) {
   for (auto _ : state) {
     RE2 re(regexp);
     RE2_CHECK_EQ(re.error(), "");
-    StringPiece sp1;
+    re2::StringView sp1;
     RE2_CHECK(RE2::FullMatch(text, re, &sp1));
   }
 }
 
 void Parse1CachedNFA(benchmark::State& state, const char* regexp,
-                     const StringPiece& text) {
+                     re2::StringView text) {
   Prog* prog = GetCachedProg(regexp);
-  StringPiece sp[2];  // 2 because sp[0] is whole match.
+  re2::StringView sp[2];  // 2 because sp[0] is whole match.
   for (auto _ : state) {
-    RE2_CHECK(prog->SearchNFA(text, StringPiece(), Prog::kAnchored,
-                              Prog::kFullMatch, sp, 2));
+    RE2_CHECK(prog->SearchNFA(text, re2::StringView(), Prog::kAnchored,
+                          Prog::kFullMatch, sp, 2));
   }
 }
 
 void Parse1CachedOnePass(benchmark::State& state, const char* regexp,
-                         const StringPiece& text) {
+                         re2::StringView text) {
   Prog* prog = GetCachedProg(regexp);
   RE2_CHECK(prog->IsOnePass());
-  StringPiece sp[2];  // 2 because sp[0] is whole match.
+  re2::StringView sp[2];  // 2 because sp[0] is whole match.
   for (auto _ : state) {
-    RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 2));
+    RE2_CHECK(prog->SearchOnePass(text, text, Prog::kAnchored,
+                                   Prog::kFullMatch, sp, 2));
   }
 }
 
 void Parse1CachedBitState(benchmark::State& state, const char* regexp,
-                          const StringPiece& text) {
+                          re2::StringView text) {
   Prog* prog = GetCachedProg(regexp);
   RE2_CHECK(prog->CanBitState());
-  StringPiece sp[2];  // 2 because sp[0] is whole match.
+  re2::StringView sp[2];  // 2 because sp[0] is whole match.
   for (auto _ : state) {
-    RE2_CHECK(prog->SearchBitState(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 2));
+    RE2_CHECK(prog->SearchBitState(text, text, Prog::kAnchored,
+                                    Prog::kFullMatch, sp, 2));
   }
 }
 
 void Parse1CachedBacktrack(benchmark::State& state, const char* regexp,
-                           const StringPiece& text) {
+                           re2::StringView text) {
   Prog* prog = GetCachedProg(regexp);
-  StringPiece sp[2];  // 2 because sp[0] is whole match.
+  re2::StringView sp[2];  // 2 because sp[0] is whole match.
   for (auto _ : state) {
-    RE2_CHECK(prog->UnsafeSearchBacktrack(text, text, Prog::kAnchored, Prog::kFullMatch, sp, 2));
+    RE2_CHECK(prog->UnsafeSearchBacktrack(text, text, Prog::kAnchored,
+                                           Prog::kFullMatch, sp, 2));
   }
 }
 
 void Parse1CachedPCRE(benchmark::State& state, const char* regexp,
-                      const StringPiece& text) {
+                      re2::StringView text) {
   PCRE& re = *GetCachedPCRE(regexp);
-  StringPiece sp1;
+  re2::StringView sp1;
   for (auto _ : state) {
     RE2_CHECK(PCRE::FullMatch(text, re, &sp1));
   }
 }
 
 void Parse1CachedRE2(benchmark::State& state, const char* regexp,
-                     const StringPiece& text) {
+                     re2::StringView text) {
   RE2& re = *GetCachedRE2(regexp);
-  StringPiece sp1;
+  re2::StringView sp1;
   for (auto _ : state) {
     RE2_CHECK(RE2::FullMatch(text, re, &sp1));
   }
 }
 
 void SearchParse2CachedPCRE(benchmark::State& state, const char* regexp,
-                            const StringPiece& text) {
+                            re2::StringView text) {
   PCRE& re = *GetCachedPCRE(regexp);
   for (auto _ : state) {
-    StringPiece sp1, sp2;
+    re2::StringView sp1, sp2;
     RE2_CHECK(PCRE::PartialMatch(text, re, &sp1, &sp2));
   }
 }
 
 void SearchParse2CachedRE2(benchmark::State& state, const char* regexp,
-                           const StringPiece& text) {
+                           re2::StringView text) {
   RE2& re = *GetCachedRE2(regexp);
   for (auto _ : state) {
-    StringPiece sp1, sp2;
+    re2::StringView sp1, sp2;
     RE2_CHECK(RE2::PartialMatch(text, re, &sp1, &sp2));
   }
 }
 
 void SearchParse1CachedPCRE(benchmark::State& state, const char* regexp,
-                            const StringPiece& text) {
+                            re2::StringView text) {
   PCRE& re = *GetCachedPCRE(regexp);
   for (auto _ : state) {
-    StringPiece sp1;
+    re2::StringView sp1;
     RE2_CHECK(PCRE::PartialMatch(text, re, &sp1));
   }
 }
 
 void SearchParse1CachedRE2(benchmark::State& state, const char* regexp,
-                           const StringPiece& text) {
+                           re2::StringView text) {
   RE2& re = *GetCachedRE2(regexp);
   for (auto _ : state) {
-    StringPiece sp1;
+    re2::StringView sp1;
     RE2_CHECK(RE2::PartialMatch(text, re, &sp1));
   }
 }
@@ -1404,12 +1421,12 @@ BENCHMARK(SimplePartialMatchPCRE)->ThreadRange(1, NumCPUs());
 #endif
 BENCHMARK(SimplePartialMatchRE2)->ThreadRange(1, NumCPUs());
 
-static std::string http_text =
+static re2::String http_text =
   "GET /asdfhjasdhfasdlfhasdflkjasdfkljasdhflaskdjhf"
   "alksdjfhasdlkfhasdlkjfhasdljkfhadsjklf HTTP/1.1";
 
 void HTTPPartialMatchPCRE(benchmark::State& state) {
-  StringPiece a;
+  re2::StringView a;
   PCRE re("(?-s)^(?:GET|POST) +([^ ]+) HTTP");
   for (auto _ : state) {
     PCRE::PartialMatch(http_text, re, &a);
@@ -1417,7 +1434,7 @@ void HTTPPartialMatchPCRE(benchmark::State& state) {
 }
 
 void HTTPPartialMatchRE2(benchmark::State& state) {
-  StringPiece a;
+  re2::StringView a;
   RE2 re("(?-s)^(?:GET|POST) +([^ ]+) HTTP");
   for (auto _ : state) {
     RE2::PartialMatch(http_text, re, &a);
@@ -1429,11 +1446,11 @@ BENCHMARK(HTTPPartialMatchPCRE)->ThreadRange(1, NumCPUs());
 #endif
 BENCHMARK(HTTPPartialMatchRE2)->ThreadRange(1, NumCPUs());
 
-static std::string smallhttp_text =
+static re2::String smallhttp_text =
   "GET /abc HTTP/1.1";
 
 void SmallHTTPPartialMatchPCRE(benchmark::State& state) {
-  StringPiece a;
+  re2::StringView a;
   PCRE re("(?-s)^(?:GET|POST) +([^ ]+) HTTP");
   for (auto _ : state) {
     PCRE::PartialMatch(smallhttp_text, re, &a);
@@ -1441,7 +1458,7 @@ void SmallHTTPPartialMatchPCRE(benchmark::State& state) {
 }
 
 void SmallHTTPPartialMatchRE2(benchmark::State& state) {
-  StringPiece a;
+  re2::StringView a;
   RE2 re("(?-s)^(?:GET|POST) +([^ ]+) HTTP");
   for (auto _ : state) {
     RE2::PartialMatch(smallhttp_text, re, &a);
@@ -1454,7 +1471,7 @@ BENCHMARK(SmallHTTPPartialMatchPCRE)->ThreadRange(1, NumCPUs());
 BENCHMARK(SmallHTTPPartialMatchRE2)->ThreadRange(1, NumCPUs());
 
 void DotMatchPCRE(benchmark::State& state) {
-  StringPiece a;
+  re2::StringView a;
   PCRE re("(?-s)^(.+)");
   for (auto _ : state) {
     PCRE::PartialMatch(http_text, re, &a);
@@ -1462,7 +1479,7 @@ void DotMatchPCRE(benchmark::State& state) {
 }
 
 void DotMatchRE2(benchmark::State& state) {
-  StringPiece a;
+  re2::StringView a;
   RE2 re("(?-s)^(.+)");
   for (auto _ : state) {
     RE2::PartialMatch(http_text, re, &a);
@@ -1475,7 +1492,7 @@ BENCHMARK(DotMatchPCRE)->ThreadRange(1, NumCPUs());
 BENCHMARK(DotMatchRE2)->ThreadRange(1, NumCPUs());
 
 void ASCIIMatchPCRE(benchmark::State& state) {
-  StringPiece a;
+  re2::StringView a;
   PCRE re("(?-s)^([ -~]+)");
   for (auto _ : state) {
     PCRE::PartialMatch(http_text, re, &a);
@@ -1483,7 +1500,7 @@ void ASCIIMatchPCRE(benchmark::State& state) {
 }
 
 void ASCIIMatchRE2(benchmark::State& state) {
-  StringPiece a;
+  re2::StringView a;
   RE2 re("(?-s)^([ -~]+)");
   for (auto _ : state) {
     RE2::PartialMatch(http_text, re, &a);
@@ -1496,7 +1513,7 @@ BENCHMARK(ASCIIMatchPCRE)->ThreadRange(1, NumCPUs());
 BENCHMARK(ASCIIMatchRE2)->ThreadRange(1, NumCPUs());
 
 void FullMatchPCRE(benchmark::State& state, const char *regexp) {
-  std::string s = RandomText(state.range(0));
+  re2::String s = RandomText(state.range(0));
   s += "ABCDEFGHIJ";
   PCRE re(regexp);
   for (auto _ : state) {
@@ -1506,7 +1523,7 @@ void FullMatchPCRE(benchmark::State& state, const char *regexp) {
 }
 
 void FullMatchRE2(benchmark::State& state, const char *regexp) {
-  std::string s = RandomText(state.range(0));
+  re2::String s = RandomText(state.range(0));
   s += "ABCDEFGHIJ";
   RE2 re(regexp, RE2::Latin1);
   for (auto _ : state) {
@@ -1515,14 +1532,26 @@ void FullMatchRE2(benchmark::State& state, const char *regexp) {
   state.SetBytesProcessed(state.iterations() * state.range(0));
 }
 
-void FullMatch_DotStar_CachedPCRE(benchmark::State& state) { FullMatchPCRE(state, "(?s).*"); }
-void FullMatch_DotStar_CachedRE2(benchmark::State& state)  { FullMatchRE2(state, "(?s).*"); }
+void FullMatch_DotStar_CachedPCRE(benchmark::State& state) {
+  FullMatchPCRE(state, "(?s).*");
+}
+void FullMatch_DotStar_CachedRE2(benchmark::State& state) {
+  FullMatchRE2(state, "(?s).*");
+}
 
-void FullMatch_DotStarDollar_CachedPCRE(benchmark::State& state) { FullMatchPCRE(state, "(?s).*$"); }
-void FullMatch_DotStarDollar_CachedRE2(benchmark::State& state)  { FullMatchRE2(state, "(?s).*$"); }
+void FullMatch_DotStarDollar_CachedPCRE(benchmark::State& state) {
+  FullMatchPCRE(state, "(?s).*$");
+}
+void FullMatch_DotStarDollar_CachedRE2(benchmark::State& state) {
+  FullMatchRE2(state, "(?s).*$");
+}
 
-void FullMatch_DotStarCapture_CachedPCRE(benchmark::State& state) { FullMatchPCRE(state, "(?s)((.*)()()($))"); }
-void FullMatch_DotStarCapture_CachedRE2(benchmark::State& state)  { FullMatchRE2(state, "(?s)((.*)()()($))"); }
+void FullMatch_DotStarCapture_CachedPCRE(benchmark::State& state) {
+  FullMatchPCRE(state, "(?s)((.*)()()($))");
+}
+void FullMatch_DotStarCapture_CachedRE2(benchmark::State& state) {
+  FullMatchRE2(state, "(?s)((.*)()()($))");
+}
 
 #ifdef USEPCRE
 BENCHMARK_RANGE(FullMatch_DotStar_CachedPCRE, 8, 2<<20);
@@ -1541,8 +1570,8 @@ BENCHMARK_RANGE(FullMatch_DotStarCapture_CachedRE2,  8, 2<<20);
 
 void PossibleMatchRangeCommon(benchmark::State& state, const char* regexp) {
   RE2 re(regexp);
-  std::string min;
-  std::string max;
+  re2::String min;
+  re2::String max;
   const int kMaxLen = 16;
   for (auto _ : state) {
     RE2_CHECK(re.PossibleMatchRange(&min, &max, kMaxLen));

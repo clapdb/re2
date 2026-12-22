@@ -10,16 +10,16 @@
 
 #include <stdint.h>
 #include <string.h>
-#include <unordered_map>
+
 #include <utility>
 
-#include "util/logging.h"
-#include "util/utf.h"
+#include "re2/support.h"
 #include "re2/pod_array.h"
 #include "re2/prog.h"
 #include "re2/re2.h"
 #include "re2/regexp.h"
 #include "re2/walker-inl.h"
+#include "util/utf.h"
 
 namespace re2 {
 
@@ -119,7 +119,7 @@ class Compiler : public Regexp::Walker<Frag> {
   Frag PostVisit(Regexp* re, Frag parent_arg, Frag pre_arg, Frag* child_args,
                  int nchild_args);
   Frag ShortVisit(Regexp* re, Frag parent_arg);
-  Frag Copy(Frag arg);
+  Frag Copy(const Frag& arg);
 
   // Given fragment a, returns a+ or a+?; a* or a*?; a? or a??
   Frag Plus(Frag a, bool nongreedy);
@@ -200,7 +200,7 @@ class Compiler : public Regexp::Walker<Frag> {
   Frag DotStar();
 
  private:
-  Prog* prog_;         // Program being built.
+  internal::UniquePtr<Prog> prog_;  // Program being built.
   bool failed_;        // Did we give up compiling?
   Encoding encoding_;  // Input encoding
   bool reversed_;      // Should program run backward over text?
@@ -211,7 +211,7 @@ class Compiler : public Regexp::Walker<Frag> {
 
   int64_t max_mem_;    // Total memory budget.
 
-  std::unordered_map<uint64_t, int> rune_cache_;
+  re2::internal::flat_hash_map<uint64_t, int> rune_cache_;
   Frag rune_range_;
 
   RE2::Anchor anchor_;  // anchor mode for RE2::Set
@@ -221,7 +221,7 @@ class Compiler : public Regexp::Walker<Frag> {
 };
 
 Compiler::Compiler() {
-  prog_ = new Prog();
+  prog_.reset(new Prog());
   failed_ = false;
   encoding_ = kEncodingUTF8;
   reversed_ = false;
@@ -233,9 +233,7 @@ Compiler::Compiler() {
   max_ninst_ = 0;  // Caller must change
 }
 
-Compiler::~Compiler() {
-  delete prog_;
-}
+Compiler::~Compiler() = default;
 
 int Compiler::AllocInst(int n) {
   if (failed_ || ninst_ + n > max_ninst_) {
@@ -478,7 +476,7 @@ static uint64_t MakeRuneCacheKey(uint8_t lo, uint8_t hi, bool foldcase,
 int Compiler::CachedRuneByteSuffix(uint8_t lo, uint8_t hi, bool foldcase,
                                    int next) {
   uint64_t key = MakeRuneCacheKey(lo, hi, foldcase, next);
-  std::unordered_map<uint64_t, int>::const_iterator it = rune_cache_.find(key);
+  re2::internal::flat_hash_map<uint64_t, int>::const_iterator it = rune_cache_.find(key);
   if (it != rune_cache_.end())
     return it->second;
   int id = UncachedRuneByteSuffix(lo, hi, foldcase, next);
@@ -521,8 +519,8 @@ void Compiler::AddSuffix(int id) {
 }
 
 int Compiler::AddSuffixRecursive(int root, int id) {
-  DCHECK(inst_[root].opcode() == kInstAlt ||
-         inst_[root].opcode() == kInstByteRange);
+  RE2_DCHECK(inst_[root].opcode() == kInstAlt ||
+              inst_[root].opcode() == kInstByteRange);
 
   Frag f = FindByteRange(root, id);
   if (IsNoMatch(f)) {
@@ -564,7 +562,7 @@ int Compiler::AddSuffixRecursive(int root, int id) {
   if (!IsCachedRuneByteSuffix(id)) {
     // The head should be the instruction most recently allocated, so free it
     // instead of leaving it unreachable.
-    DCHECK_EQ(id, ninst_-1);
+    RE2_DCHECK_EQ(id, ninst_-1);
     inst_[id].out_opcode_ = 0;
     inst_[id].out1_ = 0;
     ninst_--;
@@ -612,7 +610,7 @@ Frag Compiler::FindByteRange(int root, int id) {
       return NoMatch();
   }
 
-  LOG(DFATAL) << "should never happen";
+  RE2_LOG(DFATAL) << "should never happen";
   return NoMatch();
 }
 
@@ -737,7 +735,7 @@ void Compiler::AddRuneRangeUTF8(Rune lo, Rune hi, bool foldcase) {
   int n = runetochar(reinterpret_cast<char*>(ulo), &lo);
   int m = runetochar(reinterpret_cast<char*>(uhi), &hi);
   (void)m;  // USED(m)
-  DCHECK_EQ(n, m);
+  RE2_DCHECK_EQ(n, m);
 
   // The logic below encodes this thinking:
   //
@@ -787,10 +785,10 @@ void Compiler::AddRuneRangeUTF8(Rune lo, Rune hi, bool foldcase) {
 }
 
 // Should not be called.
-Frag Compiler::Copy(Frag arg) {
+Frag Compiler::Copy(const Frag& arg) {
   // We're using WalkExponential; there should be no copying.
   failed_ = true;
-  LOG(DFATAL) << "Compiler::Copy called!";
+  RE2_LOG(DFATAL) << "Compiler::Copy called!";
   return NoMatch();
 }
 
@@ -917,7 +915,7 @@ Frag Compiler::PostVisit(Regexp* re, Frag, Frag, Frag* child_frags,
       if (cc->empty()) {
         // This can't happen.
         failed_ = true;
-        LOG(DFATAL) << "No ranges in char class";
+        RE2_LOG(DFATAL) << "No ranges in char class";
         return NoMatch();
       }
 
@@ -975,52 +973,48 @@ Frag Compiler::PostVisit(Regexp* re, Frag, Frag, Frag* child_frags,
       return EmptyWidth(kEmptyNonWordBoundary);
   }
   failed_ = true;
-  LOG(DFATAL) << "Missing case in Compiler: " << re->op();
+  RE2_LOG(DFATAL) << "Missing case in Compiler: " << re->op();
   return NoMatch();
 }
 
 // Is this regexp required to start at the beginning of the text?
 // Only approximate; can return false for complicated regexps like (\Aa|\Ab),
 // but handles (\A(a|b)).  Could use the Walker to write a more exact one.
-static bool IsAnchorStart(Regexp** pre, int depth) {
-  Regexp* re = *pre;
-  Regexp* sub;
+static bool IsAnchorStart(internal::RegexpRef& re, int depth) {
+  internal::RegexpRef sub;
   // The depth limit makes sure that we don't overflow
   // the stack on a deeply nested regexp.  As the comment
   // above says, IsAnchorStart is conservative, so returning
   // a false negative is okay.  The exact limit is somewhat arbitrary.
-  if (re == NULL || depth >= 4)
+  if (!re || depth >= 4)
     return false;
   switch (re->op()) {
     default:
       break;
     case kRegexpConcat:
       if (re->nsub() > 0) {
-        sub = re->sub()[0]->Incref();
-        if (IsAnchorStart(&sub, depth+1)) {
+        sub = internal::RegexpRef::Retain(re->sub()[0]);
+        if (IsAnchorStart(sub, depth + 1)) {
           PODArray<Regexp*> subcopy(re->nsub());
-          subcopy[0] = sub;  // already have reference
+          subcopy[0] = sub.release();
           for (int i = 1; i < re->nsub(); i++)
-            subcopy[i] = re->sub()[i]->Incref();
-          *pre = Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags());
-          re->Decref();
+            subcopy[i] = internal::RegexpRef::Retain(re->sub()[i]).release();
+          re = internal::RegexpRef::Adopt(
+              Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags()));
           return true;
         }
-        sub->Decref();
       }
       break;
     case kRegexpCapture:
-      sub = re->sub()[0]->Incref();
-      if (IsAnchorStart(&sub, depth+1)) {
-        *pre = Regexp::Capture(sub, re->parse_flags(), re->cap());
-        re->Decref();
+      sub = internal::RegexpRef::Retain(re->sub()[0]);
+      if (IsAnchorStart(sub, depth + 1)) {
+        re = internal::RegexpRef::Adopt(
+            Regexp::Capture(sub.release(), re->parse_flags(), re->cap()));
         return true;
       }
-      sub->Decref();
       break;
     case kRegexpBeginText:
-      *pre = Regexp::LiteralString(NULL, 0, re->parse_flags());
-      re->Decref();
+      re = internal::RegexpRef::Adopt(Regexp::LiteralString(NULL, 0, re->parse_flags()));
       return true;
   }
   return false;
@@ -1029,45 +1023,41 @@ static bool IsAnchorStart(Regexp** pre, int depth) {
 // Is this regexp required to start at the end of the text?
 // Only approximate; can return false for complicated regexps like (a\z|b\z),
 // but handles ((a|b)\z).  Could use the Walker to write a more exact one.
-static bool IsAnchorEnd(Regexp** pre, int depth) {
-  Regexp* re = *pre;
-  Regexp* sub;
+static bool IsAnchorEnd(internal::RegexpRef& re, int depth) {
+  internal::RegexpRef sub;
   // The depth limit makes sure that we don't overflow
   // the stack on a deeply nested regexp.  As the comment
   // above says, IsAnchorEnd is conservative, so returning
   // a false negative is okay.  The exact limit is somewhat arbitrary.
-  if (re == NULL || depth >= 4)
+  if (!re || depth >= 4)
     return false;
   switch (re->op()) {
     default:
       break;
     case kRegexpConcat:
       if (re->nsub() > 0) {
-        sub = re->sub()[re->nsub() - 1]->Incref();
-        if (IsAnchorEnd(&sub, depth+1)) {
+        sub = internal::RegexpRef::Retain(re->sub()[re->nsub() - 1]);
+        if (IsAnchorEnd(sub, depth + 1)) {
           PODArray<Regexp*> subcopy(re->nsub());
-          subcopy[re->nsub() - 1] = sub;  // already have reference
+          subcopy[re->nsub() - 1] = sub.release();
           for (int i = 0; i < re->nsub() - 1; i++)
-            subcopy[i] = re->sub()[i]->Incref();
-          *pre = Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags());
-          re->Decref();
+            subcopy[i] = internal::RegexpRef::Retain(re->sub()[i]).release();
+          re = internal::RegexpRef::Adopt(
+              Regexp::Concat(subcopy.data(), re->nsub(), re->parse_flags()));
           return true;
         }
-        sub->Decref();
       }
       break;
     case kRegexpCapture:
-      sub = re->sub()[0]->Incref();
-      if (IsAnchorEnd(&sub, depth+1)) {
-        *pre = Regexp::Capture(sub, re->parse_flags(), re->cap());
-        re->Decref();
+      sub = internal::RegexpRef::Retain(re->sub()[0]);
+      if (IsAnchorEnd(sub, depth + 1)) {
+        re = internal::RegexpRef::Adopt(
+            Regexp::Capture(sub.release(), re->parse_flags(), re->cap()));
         return true;
       }
-      sub->Decref();
       break;
     case kRegexpEndText:
-      *pre = Regexp::LiteralString(NULL, 0, re->parse_flags());
-      re->Decref();
+      re = internal::RegexpRef::Adopt(Regexp::LiteralString(NULL, 0, re->parse_flags()));
       return true;
   }
   return false;
@@ -1115,18 +1105,18 @@ Prog* Compiler::Compile(Regexp* re, bool reversed, int64_t max_mem) {
 
   // Simplify to remove things like counted repetitions
   // and character classes like \d.
-  Regexp* sre = re->Simplify();
-  if (sre == NULL)
+  auto sre = internal::RegexpRef::Adopt(re->Simplify());
+  if (!sre)
     return NULL;
 
   // Record whether prog is anchored, removing the anchors.
   // (They get in the way of other optimizations.)
-  bool is_anchor_start = IsAnchorStart(&sre, 0);
-  bool is_anchor_end = IsAnchorEnd(&sre, 0);
+  bool is_anchor_start = IsAnchorStart(sre, 0);
+  bool is_anchor_end = IsAnchorEnd(sre, 0);
 
   // Generate fragment for entire regexp.
-  Frag all = c.WalkExponential(sre, Frag(), 2*c.max_ninst_);
-  sre->Decref();
+  Frag all = c.WalkExponential(sre.get(), Frag(), 2*c.max_ninst_);
+  sre.reset();
   if (c.failed_)
     return NULL;
 
@@ -1174,7 +1164,7 @@ Prog* Compiler::Finish(Regexp* re) {
   prog_->ComputeByteMap();
 
   if (!prog_->reversed()) {
-    std::string prefix;
+    re2::String prefix;
     bool prefix_foldcase;
     if (re->RequiredPrefixForAccel(&prefix, &prefix_foldcase))
       prog_->ConfigurePrefixAccel(prefix, prefix_foldcase);
@@ -1193,9 +1183,7 @@ Prog* Compiler::Finish(Regexp* re) {
     prog_->set_dfa_mem(m);
   }
 
-  Prog* p = prog_;
-  prog_ = NULL;
-  return p;
+  return prog_.release();
 }
 
 // Converts Regexp to Prog.
@@ -1216,12 +1204,12 @@ Prog* Compiler::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {
   Compiler c;
   c.Setup(re->parse_flags(), max_mem, anchor);
 
-  Regexp* sre = re->Simplify();
-  if (sre == NULL)
+  auto sre = internal::RegexpRef::Adopt(re->Simplify());
+  if (!sre)
     return NULL;
 
-  Frag all = c.WalkExponential(sre, Frag(), 2*c.max_ninst_);
-  sre->Decref();
+  Frag all = c.WalkExponential(sre.get(), Frag(), 2*c.max_ninst_);
+  sre.reset();
   if (c.failed_)
     return NULL;
 
@@ -1236,22 +1224,18 @@ Prog* Compiler::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {
   c.prog_->set_start(all.begin);
   c.prog_->set_start_unanchored(all.begin);
 
-  Prog* prog = c.Finish(re);
-  if (prog == NULL)
+  internal::UniquePtr<Prog> prog(c.Finish(re));
+  if (!prog)
     return NULL;
 
   // Make sure DFA has enough memory to operate,
   // since we're not going to fall back to the NFA.
   bool dfa_failed = false;
-  StringPiece sp = "hello, world";
+  re2::StringView sp = "hello, world";
   prog->SearchDFA(sp, sp, Prog::kAnchored, Prog::kManyMatch,
                   NULL, &dfa_failed, NULL);
-  if (dfa_failed) {
-    delete prog;
-    return NULL;
-  }
-
-  return prog;
+  if (dfa_failed) return NULL;
+  return prog.release();
 }
 
 Prog* Prog::CompileSet(Regexp* re, RE2::Anchor anchor, int64_t max_mem) {

@@ -5,10 +5,10 @@
 // Test simplify.cc.
 
 #include <string.h>
-#include <string>
 
-#include "util/test.h"
-#include "util/logging.h"
+#include "re2/testing/support.h"
+#include "gtest/gtest.h"
+#include "re2/re2.h"
 #include "re2/regexp.h"
 
 namespace re2 {
@@ -139,6 +139,22 @@ static Test tests[] = {
   { "(){1,}", "()+" },
   { "(){0,2}", "(?:()()?)?" },
 
+  // For an empty-width op OR a concatenation or alternation of empty-width
+  // ops, test that the repetition count is capped at 1.
+  { "(?:^){0,}", "^*" },            // x{0,} -> x*
+  { "(?:$){28,}", "$+" },           // x{N,} -> x{1,} -> x+
+  { "(?-m:^){0,30}", "(?-m:^)?" },  // x{0,N} -> x{0,1} -> x?
+  { "(?-m:$){28,30}", "(?-m:$)" },  // x{N,M} -> x{1,1} -> x
+  { "\\b(?:\\b\\B){999}\\B", "\\b\\b\\B\\B" },
+  { "\\b(?:\\b|\\B){999}\\B", "\\b(?:\\b|\\B)\\B" },
+  // NonGreedy should also be handled.
+  { "(?:^){0,}?", "^*?" },
+  { "(?:$){28,}?", "$+?" },
+  { "(?-m:^){0,30}?", "(?-m:^)??" },
+  { "(?-m:$){28,30}?", "(?-m:$)" },
+  { "\\b(?:\\b\\B){999}?\\B", "\\b\\b\\B\\B" },
+  { "\\b(?:\\b|\\B){999}?\\B", "\\b(?:\\b|\\B)\\B" },
+
   // Test that coalescing occurs and that the resulting repeats are simplified.
   // Two-op combinations of *, +, ?, {n}, {n,} and {n,m} with a literal:
   { "a*a*", "a*" },
@@ -245,9 +261,9 @@ static Test tests[] = {
 };
 
 TEST(TestSimplify, SimpleRegexps) {
-  for (size_t i = 0; i < arraysize(tests); i++) {
+  for (size_t i = 0; i < RE2_ARRAYSIZE(tests); i++) {
     RegexpStatus status;
-    VLOG(1) << "Testing " << tests[i].regexp;
+    RE2_VLOG(1) << "Testing " << tests[i].regexp;
     Regexp* re = Regexp::Parse(tests[i].regexp,
                                Regexp::MatchNL | (Regexp::LikePerl &
                                                   ~Regexp::OneLine),
@@ -268,6 +284,28 @@ TEST(TestSimplify, SimpleRegexps) {
     re->Decref();
     sre->Decref();
   }
+}
+
+TEST(TestSimplify, SharedSubexpressionOutlivesOriginal) {
+  RegexpStatus status;
+  const auto flags = Regexp::LikePerl;
+  auto child = internal::RegexpRef::Adopt(Regexp::Parse("(ab){2}", flags, &status));
+  ASSERT_TRUE(child);
+  // Walk visits the first child and uses Copy for the second occurrence.
+  Regexp* parts[] = {child->Incref(), child->Incref()};
+  auto original = internal::RegexpRef::Adopt(Regexp::Concat(parts, 2, flags));
+  ASSERT_EQ(original->sub()[0], original->sub()[1]);
+
+  auto rewritten = internal::RegexpRef::Adopt(original->Simplify());
+  ASSERT_TRUE(rewritten);
+  original.reset();
+  child.reset();
+  RE2 matcher(rewritten->ToString());
+  rewritten.reset();
+
+  ASSERT_TRUE(matcher.ok());
+  EXPECT_TRUE(RE2::FullMatch("abababab", matcher));
+  EXPECT_FALSE(RE2::FullMatch("ababab", matcher));
 }
 
 }  // namespace re2

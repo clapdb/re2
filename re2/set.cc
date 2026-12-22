@@ -5,17 +5,16 @@
 #include "re2/set.h"
 
 #include <stddef.h>
+
 #include <algorithm>
-#include <memory>
 #include <utility>
 
-#include "util/util.h"
-#include "util/logging.h"
+#include "re2/support.h"
 #include "re2/pod_array.h"
 #include "re2/prog.h"
 #include "re2/re2.h"
 #include "re2/regexp.h"
-#include "re2/stringpiece.h"
+#include "re2/sparse_set.h"
 
 namespace re2 {
 
@@ -27,10 +26,7 @@ RE2::Set::Set(const RE2::Options& options, RE2::Anchor anchor)
   options_.set_never_capture(true);  // might unblock some optimisations
 }
 
-RE2::Set::~Set() {
-  for (size_t i = 0; i < elem_.size(); i++)
-    elem_[i].second->Decref();
-}
+RE2::Set::~Set() = default;
 
 RE2::Set::Set(Set&& other)
     : options_(other.options_),
@@ -43,30 +39,36 @@ RE2::Set::Set(Set&& other)
   other.elem_.shrink_to_fit();
   other.compiled_ = false;
   other.size_ = 0;
-  other.prog_.reset();
 }
 
 RE2::Set& RE2::Set::operator=(Set&& other) {
+  if (this == &other) return *this;
   this->~Set();
   (void) new (this) Set(std::move(other));
   return *this;
 }
 
-int RE2::Set::Add(const StringPiece& pattern, std::string* error) {
+int RE2::Set::Size() const {
+  if (!compiled_)
+    return static_cast<int>(elem_.size());
+  return size_;
+}
+
+int RE2::Set::Add(re2::StringView pattern, re2::String* error) {
   if (compiled_) {
-    LOG(DFATAL) << "RE2::Set::Add() called after compiling";
+    RE2_LOG(DFATAL) << "RE2::Set::Add() called after compiling";
     return -1;
   }
 
   Regexp::ParseFlags pf = static_cast<Regexp::ParseFlags>(
     options_.ParseFlags());
   RegexpStatus status;
-  re2::Regexp* re = Regexp::Parse(pattern, pf, &status);
-  if (re == NULL) {
+  auto re = internal::RegexpRef::Adopt(Regexp::Parse(pattern, pf, &status));
+  if (!re) {
     if (error != NULL)
       *error = status.Text();
     if (options_.log_errors())
-      LOG(ERROR) << "Error parsing '" << pattern << "': " << status.Text();
+      RE2_LOG(ERROR) << "Error parsing '" << pattern << "': " << status.Text();
     return -1;
   }
 
@@ -77,23 +79,22 @@ int RE2::Set::Add(const StringPiece& pattern, std::string* error) {
     int nsub = re->nsub();
     PODArray<re2::Regexp*> sub(nsub + 1);
     for (int i = 0; i < nsub; i++)
-      sub[i] = re->sub()[i]->Incref();
+      sub[i] = internal::RegexpRef::Retain(re->sub()[i]).release();
     sub[nsub] = m;
-    re->Decref();
-    re = re2::Regexp::Concat(sub.data(), nsub + 1, pf);
+    re = internal::RegexpRef::Adopt(re2::Regexp::Concat(sub.data(), nsub + 1, pf));
   } else {
     re2::Regexp* sub[2];
-    sub[0] = re;
+    sub[0] = re.release();
     sub[1] = m;
-    re = re2::Regexp::Concat(sub, 2, pf);
+    re = internal::RegexpRef::Adopt(re2::Regexp::Concat(sub, 2, pf));
   }
-  elem_.emplace_back(std::string(pattern), re);
+  elem_.emplace_back(re2::String(pattern), std::move(re));
   return n;
 }
 
 bool RE2::Set::Compile() {
   if (compiled_) {
-    LOG(DFATAL) << "RE2::Set::Compile() called more than once";
+    RE2_LOG(DFATAL) << "RE2::Set::Compile() called more than once";
     return false;
   }
   compiled_ = true;
@@ -101,43 +102,47 @@ bool RE2::Set::Compile() {
 
   // Sort the elements by their patterns. This is good enough for now
   // until we have a Regexp comparison function. (Maybe someday...)
-  std::sort(elem_.begin(), elem_.end(),
-            [](const Elem& a, const Elem& b) -> bool {
-              return a.first < b.first;
-            });
+  re2::internal::Sort(elem_.begin(), elem_.end(),
+                      [](const Elem& a, const Elem& b) -> bool {
+                        return a.first < b.first;
+                      });
 
   PODArray<re2::Regexp*> sub(size_);
   for (int i = 0; i < size_; i++)
-    sub[i] = elem_[i].second;
+    sub[i] = elem_[i].second.release();
   elem_.clear();
   elem_.shrink_to_fit();
 
   Regexp::ParseFlags pf = static_cast<Regexp::ParseFlags>(
     options_.ParseFlags());
-  re2::Regexp* re = re2::Regexp::Alternate(sub.data(), size_, pf);
+  auto re = internal::RegexpRef::Adopt(re2::Regexp::Alternate(sub.data(), size_, pf));
 
-  prog_.reset(Prog::CompileSet(re, anchor_, options_.max_mem()));
-  re->Decref();
-  return prog_ != nullptr;
+  prog_.reset(Prog::CompileSet(re.get(), anchor_, options_.max_mem()));
+  return static_cast<bool>(prog_);
 }
 
-bool RE2::Set::Match(const StringPiece& text, std::vector<int>* v) const {
+bool RE2::Set::Match(re2::StringView text, re2::Vector<int>* v) const {
   return Match(text, v, NULL);
 }
 
-bool RE2::Set::Match(const StringPiece& text, std::vector<int>* v,
+bool RE2::Set::Match(re2::StringView text, re2::Vector<int>* v,
                      ErrorInfo* error_info) const {
   if (!compiled_) {
     if (error_info != NULL)
       error_info->kind = kNotCompiled;
-    LOG(DFATAL) << "RE2::Set::Match() called before compiling";
+    RE2_LOG(DFATAL) << "RE2::Set::Match() called before compiling";
+    return false;
+  }
+  if (!prog_) {
+    // Compile() consumed the expressions but could not build a program.
+    if (error_info != NULL) error_info->kind = kOutOfMemory;
     return false;
   }
 #ifdef RE2_HAVE_THREAD_LOCAL
   hooks::context = NULL;
 #endif
   bool dfa_failed = false;
-  std::unique_ptr<SparseSet> matches;
+  internal::UniquePtr<SparseSet> matches;
   if (v != NULL) {
     matches.reset(new SparseSet(size_));
     v->clear();
@@ -146,10 +151,10 @@ bool RE2::Set::Match(const StringPiece& text, std::vector<int>* v,
                               NULL, &dfa_failed, matches.get());
   if (dfa_failed) {
     if (options_.log_errors())
-      LOG(ERROR) << "DFA out of memory: "
-                 << "program size " << prog_->size() << ", "
-                 << "list count " << prog_->list_count() << ", "
-                 << "bytemap range " << prog_->bytemap_range();
+      RE2_LOG(ERROR) << "DFA out of memory: "
+                      << "program size " << prog_->size() << ", "
+                      << "list count " << prog_->list_count() << ", "
+                      << "bytemap range " << prog_->bytemap_range();
     if (error_info != NULL)
       error_info->kind = kOutOfMemory;
     return false;
@@ -163,7 +168,7 @@ bool RE2::Set::Match(const StringPiece& text, std::vector<int>* v,
     if (matches->empty()) {
       if (error_info != NULL)
         error_info->kind = kInconsistent;
-      LOG(DFATAL) << "RE2::Set::Match() matched, but no matches returned?!";
+      RE2_LOG(DFATAL) << "RE2::Set::Match() matched, but no matches returned";
       return false;
     }
     v->assign(matches->begin(), matches->end());

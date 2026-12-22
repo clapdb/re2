@@ -5,11 +5,10 @@
 #include "re2/filtered_re2.h"
 
 #include <stddef.h>
-#include <string>
+
 #include <utility>
 
-#include "util/util.h"
-#include "util/logging.h"
+#include "re2/support.h"
 #include "re2/prefilter.h"
 #include "re2/prefilter_tree.h"
 
@@ -17,18 +16,15 @@ namespace re2 {
 
 FilteredRE2::FilteredRE2()
     : compiled_(false),
-      prefilter_tree_(new PrefilterTree()) {
+      prefilter_tree_(internal::AllocateOwned<PrefilterTree>()) {
 }
 
 FilteredRE2::FilteredRE2(int min_atom_len)
     : compiled_(false),
-      prefilter_tree_(new PrefilterTree(min_atom_len)) {
+      prefilter_tree_(internal::AllocateOwned<PrefilterTree>(min_atom_len)) {
 }
 
-FilteredRE2::~FilteredRE2() {
-  for (size_t i = 0; i < re2_vec_.size(); i++)
-    delete re2_vec_[i];
-}
+FilteredRE2::~FilteredRE2() = default;
 
 FilteredRE2::FilteredRE2(FilteredRE2&& other)
     : re2_vec_(std::move(other.re2_vec_)),
@@ -37,68 +33,68 @@ FilteredRE2::FilteredRE2(FilteredRE2&& other)
   other.re2_vec_.clear();
   other.re2_vec_.shrink_to_fit();
   other.compiled_ = false;
-  other.prefilter_tree_.reset(new PrefilterTree());
+  other.prefilter_tree_ = internal::AllocateOwned<PrefilterTree>();
 }
 
 FilteredRE2& FilteredRE2::operator=(FilteredRE2&& other) {
+  if (this == &other) return *this;
   this->~FilteredRE2();
   (void) new (this) FilteredRE2(std::move(other));
   return *this;
 }
 
-RE2::ErrorCode FilteredRE2::Add(const StringPiece& pattern,
+RE2::ErrorCode FilteredRE2::Add(re2::StringView pattern,
                                 const RE2::Options& options, int* id) {
-  RE2* re = new RE2(pattern, options);
+  auto re = internal::AllocateOwned<RE2>(pattern, options);
   RE2::ErrorCode code = re->error_code();
 
   if (!re->ok()) {
     if (options.log_errors()) {
-      LOG(ERROR) << "Couldn't compile regular expression, skipping: "
-                 << pattern << " due to error " << re->error();
+      RE2_LOG(ERROR) << "Couldn't compile regular expression, skipping: "
+                      << pattern << " due to error " << re->error();
     }
-    delete re;
   } else {
     *id = static_cast<int>(re2_vec_.size());
-    re2_vec_.push_back(re);
+    re2_vec_.push_back(std::move(re));
   }
 
   return code;
 }
 
-void FilteredRE2::Compile(std::vector<std::string>* atoms) {
+void FilteredRE2::Compile(re2::Vector<re2::String>* atoms) {
   if (compiled_) {
-    LOG(ERROR) << "Compile called already.";
+    RE2_LOG(ERROR) << "Compile called already.";
     return;
   }
 
+  // Similarly to PrefilterTree::Compile(), make compiling
+  // a no-op if it's attempted before adding any patterns.
   if (re2_vec_.empty()) {
-    LOG(ERROR) << "Compile called before Add.";
     return;
   }
 
   for (size_t i = 0; i < re2_vec_.size(); i++) {
-    Prefilter* prefilter = Prefilter::FromRE2(re2_vec_[i]);
-    prefilter_tree_->Add(prefilter);
+    prefilter_tree_->Add(Prefilter::FromRE2(re2_vec_[i].get()));
   }
   atoms->clear();
   prefilter_tree_->Compile(atoms);
   compiled_ = true;
 }
 
-int FilteredRE2::SlowFirstMatch(const StringPiece& text) const {
+int FilteredRE2::SlowFirstMatch(re2::StringView text) const {
   for (size_t i = 0; i < re2_vec_.size(); i++)
     if (RE2::PartialMatch(text, *re2_vec_[i]))
       return static_cast<int>(i);
   return -1;
 }
 
-int FilteredRE2::FirstMatch(const StringPiece& text,
-                            const std::vector<int>& atoms) const {
+int FilteredRE2::FirstMatch(re2::StringView text,
+                            const re2::Vector<int>& atoms) const {
   if (!compiled_) {
-    LOG(DFATAL) << "FirstMatch called before Compile.";
+    RE2_LOG(DFATAL) << "FirstMatch called before Compile.";
     return -1;
   }
-  std::vector<int> regexps;
+  re2::Vector<int> regexps;
   prefilter_tree_->RegexpsGivenStrings(atoms, &regexps);
   for (size_t i = 0; i < regexps.size(); i++)
     if (RE2::PartialMatch(text, *re2_vec_[regexps[i]]))
@@ -106,12 +102,11 @@ int FilteredRE2::FirstMatch(const StringPiece& text,
   return -1;
 }
 
-bool FilteredRE2::AllMatches(
-    const StringPiece& text,
-    const std::vector<int>& atoms,
-    std::vector<int>* matching_regexps) const {
+bool FilteredRE2::AllMatches(re2::StringView text,
+                             const re2::Vector<int>& atoms,
+                             re2::Vector<int>* matching_regexps) const {
   matching_regexps->clear();
-  std::vector<int> regexps;
+  re2::Vector<int> regexps;
   prefilter_tree_->RegexpsGivenStrings(atoms, &regexps);
   for (size_t i = 0; i < regexps.size(); i++)
     if (RE2::PartialMatch(text, *re2_vec_[regexps[i]]))
@@ -119,14 +114,13 @@ bool FilteredRE2::AllMatches(
   return !matching_regexps->empty();
 }
 
-void FilteredRE2::AllPotentials(
-    const std::vector<int>& atoms,
-    std::vector<int>* potential_regexps) const {
+void FilteredRE2::AllPotentials(const re2::Vector<int>& atoms,
+                                re2::Vector<int>* potential_regexps) const {
   prefilter_tree_->RegexpsGivenStrings(atoms, potential_regexps);
 }
 
-void FilteredRE2::RegexpsGivenStrings(const std::vector<int>& matched_atoms,
-                                      std::vector<int>* passed_regexps) {
+void FilteredRE2::RegexpsGivenStrings(const re2::Vector<int>& matched_atoms,
+                                      re2::Vector<int>* passed_regexps) {
   prefilter_tree_->RegexpsGivenStrings(matched_atoms, passed_regexps);
 }
 

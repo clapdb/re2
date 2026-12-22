@@ -10,10 +10,10 @@
 
 #include <vector>
 
-#include "re2/stringpiece.h"
+#include "re2/testing/support.h"
 #include "re2/prog.h"
-#include "re2/regexp.h"
 #include "re2/re2.h"
+#include "re2/regexp.h"
 #include "util/pcre.h"
 
 namespace re2 {
@@ -51,7 +51,7 @@ class TestInstance {
  public:
   struct Result;
 
-  TestInstance(const StringPiece& regexp, Prog::MatchKind kind,
+  TestInstance(re2::StringView regexp, Prog::MatchKind kind,
                Regexp::ParseFlags flags);
   ~TestInstance();
   Regexp::ParseFlags flags() { return flags_; }
@@ -59,20 +59,18 @@ class TestInstance {
 
   // Runs a single test case: search in text, which is in context,
   // using the given anchoring.
-  bool RunCase(const StringPiece& text, const StringPiece& context,
+  bool RunCase(re2::StringView text, re2::StringView context,
                Prog::Anchor anchor);
 
  private:
   // Runs a single search using the named engine type.
-  void RunSearch(Engine type,
-                 const StringPiece& text, const StringPiece& context,
-                 Prog::Anchor anchor,
-                 Result *result);
+  void RunSearch(Engine type, re2::StringView text, re2::StringView context,
+                 Prog::Anchor anchor, Result* result);
 
-  void LogMatch(const char* prefix, Engine e, const StringPiece& text,
-                const StringPiece& context, Prog::Anchor anchor);
+  void LogMatch(const char* prefix, Engine e, re2::StringView text,
+                re2::StringView context, Prog::Anchor anchor);
 
-  const StringPiece regexp_str_;    // regexp being tested
+  re2::StringView regexp_str_;    // regexp being tested
   Prog::MatchKind kind_;            // kind of match
   Regexp::ParseFlags flags_;        // flags for parsing regexp_str_
   bool error_;                      // error during constructor?
@@ -91,32 +89,32 @@ class TestInstance {
 // A group of TestInstances for all possible configurations.
 class Tester {
  public:
-  explicit Tester(const StringPiece& regexp);
+  explicit Tester(re2::StringView regexp);
   ~Tester();
 
   bool error() { return error_; }
 
   // Runs a single test case: search in text, which is in context,
   // using the given anchoring.
-  bool TestCase(const StringPiece& text, const StringPiece& context,
+  bool TestCase(re2::StringView text, re2::StringView context,
                 Prog::Anchor anchor);
 
   // Run TestCase(text, text, anchor) for all anchoring modes.
-  bool TestInput(const StringPiece& text);
+  bool TestInput(re2::StringView text);
 
   // Run TestCase(text, context, anchor) for all anchoring modes.
-  bool TestInputInContext(const StringPiece& text, const StringPiece& context);
+  bool TestInputInContext(re2::StringView text, re2::StringView context);
 
  private:
   bool error_;
-  std::vector<TestInstance*> v_;
+  re2::Vector<TestInstance*> v_;
 
   Tester(const Tester&) = delete;
   Tester& operator=(const Tester&) = delete;
 };
 
 // Run all possible tests using regexp and text.
-bool TestRegexpOnText(const StringPiece& regexp, const StringPiece& text);
+bool TestRegexpOnText(re2::StringView regexp, re2::StringView text);
 
 }  // namespace re2
 

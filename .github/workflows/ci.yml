@@ -1,25 +1,40 @@
 name: CI
 on:
-  push:
+  pull_request:
     branches: [main]
+  push:
+    branches: [main, rsc-testing]
+permissions:
+  contents: read
 jobs:
   build-appleclang:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
-        ver: [11, 14, 17, 20]
+        ver: [20]
     env:
       CC: clang
       CXX: clang++
-      # Unlike GCC and upstream Clang, AppleClang still defaults to `-std=c++98`
-      # for some reason. Also, the macOS image on GitHub Actions provides wildly
-      # numbered Xcode versions. Thus, rather than varying the compiler version,
-      # we set the `-std` flag explicitly in order to vary the language version.
-      # (The other two flags are the default provided for CXXFLAGS in Makefile.)
       CXXFLAGS: -O3 -g -std=c++${{ matrix.ver }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4.2.2
+      - name: Install GoogleTest and Benchmark
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: |
+          brew install googletest
+          git clone --depth 1 --branch v1.9.1 https://github.com/google/benchmark.git /tmp/benchmark
+          cmake -S /tmp/benchmark -B /tmp/benchmark/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBENCHMARK_ENABLE_TESTING=OFF \
+            -DBENCHMARK_ENABLE_GTEST_TESTS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$(brew --prefix)"
+          cmake --build /tmp/benchmark/build --parallel
+          cmake --install /tmp/benchmark/build
+        shell: bash
       - run: make && make test
         shell: bash
   build-clang:
@@ -27,31 +42,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ver: [9, 10, 11, 12, 13, 14, 15]
+        ver: [18]
     env:
       CC: clang-${{ matrix.ver }}
       CXX: clang++-${{ matrix.ver }}
     steps:
-      - uses: actions/checkout@v3
-      - name: Install Clang ${{ matrix.ver }}
+      - uses: actions/checkout@v4.2.2
+      - name: Install Clang ${{ matrix.ver }}, GoogleTest and Benchmark
         run: |
-          wget https://apt.llvm.org/llvm.sh
-          chmod +x ./llvm.sh
-          sudo ./llvm.sh ${{ matrix.ver }}
+          sudo apt-get update
+          sudo apt-get install -y clang-${{ matrix.ver }} libgtest-dev libbenchmark-dev pkg-config
         shell: bash
       - run: make && make test
         shell: bash
   build-gcc:
     runs-on: ubuntu-latest
-    container: gcc:${{ matrix.ver }}
     strategy:
       fail-fast: false
       matrix:
-        ver: [6, 7, 8, 9, 10, 11, 12]
+        ver: [14]
     env:
-      CC: gcc
-      CXX: g++
+      CC: gcc-${{ matrix.ver }}
+      CXX: g++-${{ matrix.ver }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4.2.2
+      - name: Install GCC ${{ matrix.ver }}, GoogleTest and Benchmark
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-${{ matrix.ver }} libgtest-dev libbenchmark-dev pkg-config
+        shell: bash
       - run: make && make test
         shell: bash

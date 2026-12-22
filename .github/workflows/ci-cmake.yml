@@ -1,15 +1,51 @@
 name: CI (CMake)
 on:
-  push:
+  pull_request:
     branches: [main]
+  push:
+    branches: [main, rsc-testing]
+permissions:
+  contents: read
 jobs:
-  build:
-    runs-on: ${{ matrix.os }}
+  build-linux:
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        build_shared_libs: [OFF, ON]
     steps:
-      - uses: actions/checkout@v3
-      - run: .github/cmake.sh
+      - uses: actions/checkout@v4.2.2
+      - name: Install GoogleTest and Benchmark
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libgtest-dev libbenchmark-dev
+        shell: bash
+      - run: |
+          .github/cmake.sh -D BUILD_SHARED_LIBS=${{ matrix.build_shared_libs }}
+        shell: bash
+  build-macos:
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        build_shared_libs: [OFF, ON]
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: Install GoogleTest and Benchmark
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: |
+          brew install googletest
+          git clone --depth 1 --branch v1.9.1 https://github.com/google/benchmark.git /tmp/benchmark
+          cmake -S /tmp/benchmark -B /tmp/benchmark/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBENCHMARK_ENABLE_TESTING=OFF \
+            -DBENCHMARK_ENABLE_GTEST_TESTS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$(brew --prefix)"
+          cmake --build /tmp/benchmark/build --parallel
+          cmake --install /tmp/benchmark/build
+        shell: bash
+      - run: .github/cmake.sh -D BUILD_SHARED_LIBS=${{ matrix.build_shared_libs }}
         shell: bash

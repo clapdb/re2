@@ -9,32 +9,40 @@
 
 #include "re2/re2.h"
 
-#include <assert.h>
-#include <ctype.h>
 #include <errno.h>
-#ifdef _MSC_VER
-#include <intrin.h>
-#endif
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
 #include <algorithm>
 #include <atomic>
-#include <iterator>
-#include <mutex>
-#include <string>
+#include <charconv>
 #include <utility>
-#include <vector>
 
-#include "util/util.h"
-#include "util/logging.h"
-#include "util/strutil.h"
-#include "util/utf.h"
+#include "re2/support.h"
 #include "re2/prog.h"
 #include "re2/regexp.h"
 #include "re2/sparse_array.h"
+#include "util/strutil.h"
+#include "util/utf.h"
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace re2 {
+
+void LazyRE2::Init(const LazyRE2* lazy_re2) {
+  lazy_re2->ptr_ = new RE2(lazy_re2->pattern_, lazy_re2->options_);
+}
+
+// Controls the maximum count permitted by GlobalReplace(); -1 is unlimited.
+static int maximum_global_replace_count = -1;
+
+void RE2::FUZZING_ONLY_set_maximum_global_replace_count(int i) {
+  maximum_global_replace_count = i;
+}
 
 // Maximum number of args we can set
 static const int kMaxArgs = 16;
@@ -58,11 +66,30 @@ RE2::Options::Options(RE2::CannedOptions opt)
     one_line_(false) {
 }
 
-// static empty objects for use as const references.
-// To avoid global constructors, allocated in RE2::Init().
-static const std::string* empty_string;
-static const std::map<std::string, int>* empty_named_groups;
-static const std::map<int, std::string>* empty_group_names;
+// Empty objects for use as const references.
+// Statically allocating the storage and then
+// lazily constructing the objects (in a once
+// in RE2::Init()) avoids global constructors
+// and the false positives (thanks, Valgrind)
+// about memory leaks at program termination.
+struct EmptyStorage {
+  re2::String empty_string;
+  re2::Map<re2::String, int> empty_named_groups;
+  re2::Map<int, re2::String> empty_group_names;
+};
+alignas(EmptyStorage) static char empty_storage[sizeof(EmptyStorage)];
+
+static inline re2::String* empty_string() {
+  return &reinterpret_cast<EmptyStorage*>(empty_storage)->empty_string;
+}
+
+static inline re2::Map<re2::String, int>* empty_named_groups() {
+  return &reinterpret_cast<EmptyStorage*>(empty_storage)->empty_named_groups;
+}
+
+static inline re2::Map<int, re2::String>* empty_group_names() {
+  return &reinterpret_cast<EmptyStorage*>(empty_storage)->empty_group_names;
+}
 
 // Converts from Regexp error code to RE2 error code.
 // Maybe some day they will diverge.  In any event, this
@@ -103,26 +130,31 @@ static RE2::ErrorCode RegexpErrorToRE2(re2::RegexpStatusCode code) {
   return RE2::ErrorInternal;
 }
 
-static std::string trunc(const StringPiece& pattern) {
+static re2::String trunc(re2::StringView pattern) {
   if (pattern.size() < 100)
-    return std::string(pattern);
-  return std::string(pattern.substr(0, 100)) + "...";
+    return re2::String(pattern);
+  return re2::String(pattern.substr(0, 100)) + "...";
 }
 
 
 RE2::RE2(const char* pattern) {
+  // If re2::StringView becomes an alias for re2::StringView,
+  // it will stop allowing NULL to be converted.
+  // Handle NULL explicitly to keep callers working no matter what.
+  if (pattern == NULL)
+    pattern = "";
   Init(pattern, DefaultOptions);
 }
 
-RE2::RE2(const std::string& pattern) {
+RE2::RE2(const re2::String& pattern) {
   Init(pattern, DefaultOptions);
 }
 
-RE2::RE2(const StringPiece& pattern) {
+RE2::RE2(re2::StringView pattern) {
   Init(pattern, DefaultOptions);
 }
 
-RE2::RE2(const StringPiece& pattern, const Options& options) {
+RE2::RE2(re2::StringView pattern, const Options& options) {
   Init(pattern, options);
 }
 
@@ -131,7 +163,7 @@ int RE2::Options::ParseFlags() const {
   switch (encoding()) {
     default:
       if (log_errors())
-        LOG(ERROR) << "Unknown encoding " << encoding();
+        RE2_LOG(ERROR) << "Unknown encoding " << encoding();
       break;
     case RE2::Options::EncodingUTF8:
       break;
@@ -170,20 +202,15 @@ int RE2::Options::ParseFlags() const {
   return flags;
 }
 
-void RE2::Init(const StringPiece& pattern, const Options& options) {
-  static std::once_flag empty_once;
-  std::call_once(empty_once, []() {
-    empty_string = new std::string;
-    empty_named_groups = new std::map<std::string, int>;
-    empty_group_names = new std::map<int, std::string>;
+void RE2::Init(re2::StringView pattern, const Options& options) {
+  static re2::internal::once_flag empty_once;
+  re2::internal::call_once(empty_once, []() {
+    (void) new (empty_storage) EmptyStorage;
   });
 
-  pattern_ = new std::string(pattern);
+  pattern_.reset(pattern.size() <= re2::String().max_size()
+                 ? new re2::String(pattern) : new re2::String);
   options_.Copy(options);
-  entire_regexp_ = NULL;
-  suffix_regexp_ = NULL;
-  error_ = empty_string;
-  error_arg_ = empty_string;
 
   num_captures_ = -1;
   error_code_ = NoError;
@@ -191,25 +218,27 @@ void RE2::Init(const StringPiece& pattern, const Options& options) {
   is_one_pass_ = false;
   prefix_foldcase_ = false;
   prefix_.clear();
-  prog_ = NULL;
+  prefix_view_ = re2::StringView();
 
-  rprog_ = NULL;
-  named_groups_ = NULL;
-  group_names_ = NULL;
+  if (pattern.size() > pattern_->max_size()) {
+    error_.reset(new re2::String("pattern exceeds SmallString's size limit"));
+    error_code_ = ErrorPatternTooLarge;
+    return;
+  }
 
   RegexpStatus status;
-  entire_regexp_ = Regexp::Parse(
+  entire_regexp_ = internal::RegexpRef::Adopt(Regexp::Parse(
     *pattern_,
     static_cast<Regexp::ParseFlags>(options_.ParseFlags()),
-    &status);
-  if (entire_regexp_ == NULL) {
+    &status));
+  if (!entire_regexp_) {
     if (options_.log_errors()) {
-      LOG(ERROR) << "Error parsing '" << trunc(*pattern_) << "': "
-                 << status.Text();
+      RE2_LOG(ERROR) << "Error parsing '" << trunc(*pattern_) << "': "
+                      << status.Text();
     }
-    error_ = new std::string(status.Text());
+    error_.reset(new re2::String(status.Text()));
     error_code_ = RegexpErrorToRE2(status.code());
-    error_arg_ = new std::string(status.error_arg());
+    error_arg_.reset(new re2::String(status.error_arg()));
     return;
   }
 
@@ -217,27 +246,29 @@ void RE2::Init(const StringPiece& pattern, const Options& options) {
   re2::Regexp* suffix;
   if (entire_regexp_->RequiredPrefix(&prefix_, &foldcase, &suffix)) {
     prefix_foldcase_ = foldcase;
-    suffix_regexp_ = suffix;
+    suffix_regexp_ = internal::RegexpRef::Adopt(suffix);
   }
   else {
-    suffix_regexp_ = entire_regexp_->Incref();
+    suffix_regexp_ = internal::RegexpRef::Retain(entire_regexp_.get());
   }
+
+  prefix_view_ = re2::StringView(prefix_);
 
   // Two thirds of the memory goes to the forward Prog,
   // one third to the reverse prog, because the forward
   // Prog has two DFAs but the reverse prog has one.
-  prog_ = suffix_regexp_->CompileToProg(options_.max_mem()*2/3);
-  if (prog_ == NULL) {
+  prog_.reset(suffix_regexp_->CompileToProg(options_.max_mem()*2/3));
+  if (!prog_) {
     if (options_.log_errors())
-      LOG(ERROR) << "Error compiling '" << trunc(*pattern_) << "'";
-    error_ = new std::string("pattern too large - compile failed");
+      RE2_LOG(ERROR) << "Error compiling '" << trunc(*pattern_) << "'";
+    error_.reset(new re2::String("pattern too large - compile failed"));
     error_code_ = RE2::ErrorPatternTooLarge;
     return;
   }
 
   // We used to compute this lazily, but it's used during the
   // typical control flow for a match call, so we now compute
-  // it eagerly, which avoids the overhead of std::once_flag.
+  // it eagerly, which avoids the overhead of re2::internal::once_flag.
   num_captures_ = suffix_regexp_->NumCaptures();
 
   // Could delay this until the first match call that
@@ -250,13 +281,13 @@ void RE2::Init(const StringPiece& pattern, const Options& options) {
 
 // Returns rprog_, computing it if needed.
 re2::Prog* RE2::ReverseProg() const {
-  std::call_once(rprog_once_, [](const RE2* re) {
-    re->rprog_ =
-        re->suffix_regexp_->CompileToReverseProg(re->options_.max_mem() / 3);
-    if (re->rprog_ == NULL) {
+  re2::internal::call_once(rprog_once_, [](const RE2* re) {
+    re->rprog_.reset(
+        re->suffix_regexp_->CompileToReverseProg(re->options_.max_mem() / 3));
+    if (!re->rprog_) {
       if (re->options_.log_errors())
-        LOG(ERROR) << "Error reverse compiling '" << trunc(*re->pattern_)
-                   << "'";
+        RE2_LOG(ERROR) << "Error reverse compiling '" << trunc(*re->pattern_)
+                        << "'";
       // We no longer touch error_ and error_code_ because failing to compile
       // the reverse Prog is not a showstopper: falling back to NFA execution
       // is fine. More importantly, an RE2 object is supposed to be logically
@@ -264,35 +295,28 @@ re2::Prog* RE2::ReverseProg() const {
       // it should continue to return that no matter what ReverseProg() does.
     }
   }, this);
-  return rprog_;
+  return rprog_.get();
 }
 
-RE2::~RE2() {
-  if (group_names_ != empty_group_names)
-    delete group_names_;
-  if (named_groups_ != empty_named_groups)
-    delete named_groups_;
-  delete rprog_;
-  delete prog_;
-  if (error_arg_ != empty_string)
-    delete error_arg_;
-  if (error_ != empty_string)
-    delete error_;
-  if (suffix_regexp_)
-    suffix_regexp_->Decref();
-  if (entire_regexp_)
-    entire_regexp_->Decref();
-  delete pattern_;
+RE2::~RE2() = default;
+
+// Empty values live in process storage and are never owned by an RE2.
+const re2::String& RE2::error() const {
+  return error_ ? *error_ : *empty_string();
+}
+
+const re2::String& RE2::error_arg() const {
+  return error_arg_ ? *error_arg_ : *empty_string();
 }
 
 int RE2::ProgramSize() const {
-  if (prog_ == NULL)
+  if (!prog_)
     return -1;
   return prog_->size();
 }
 
 int RE2::ReverseProgramSize() const {
-  if (prog_ == NULL)
+  if (!prog_)
     return -1;
   Prog* prog = ReverseProg();
   if (prog == NULL)
@@ -302,7 +326,7 @@ int RE2::ReverseProgramSize() const {
 
 // Finds the most significant non-zero bit in n.
 static int FindMSBSet(uint32_t n) {
-  DCHECK_NE(n, 0);
+  RE2_DCHECK_NE(n, uint32_t{0});
 #if defined(__GNUC__)
   return 31 ^ __builtin_clz(n);
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -322,7 +346,7 @@ static int FindMSBSet(uint32_t n) {
 #endif
 }
 
-static int Fanout(Prog* prog, std::vector<int>* histogram) {
+static int Fanout(Prog* prog, re2::Vector<int>* histogram) {
   SparseArray<int> fanout(prog->size());
   prog->Fanout(&fanout);
   int data[32] = {};
@@ -341,14 +365,14 @@ static int Fanout(Prog* prog, std::vector<int>* histogram) {
   return size-1;
 }
 
-int RE2::ProgramFanout(std::vector<int>* histogram) const {
-  if (prog_ == NULL)
+int RE2::ProgramFanout(re2::Vector<int>* histogram) const {
+  if (!prog_)
     return -1;
-  return Fanout(prog_, histogram);
+  return Fanout(prog_.get(), histogram);
 }
 
-int RE2::ReverseProgramFanout(std::vector<int>* histogram) const {
-  if (prog_ == NULL)
+int RE2::ReverseProgramFanout(re2::Vector<int>* histogram) const {
+  if (!prog_)
     return -1;
   Prog* prog = ReverseProg();
   if (prog == NULL)
@@ -357,40 +381,38 @@ int RE2::ReverseProgramFanout(std::vector<int>* histogram) const {
 }
 
 // Returns named_groups_, computing it if needed.
-const std::map<std::string, int>& RE2::NamedCapturingGroups() const {
-  std::call_once(named_groups_once_, [](const RE2* re) {
-    if (re->suffix_regexp_ != NULL)
-      re->named_groups_ = re->suffix_regexp_->NamedCaptures();
-    if (re->named_groups_ == NULL)
-      re->named_groups_ = empty_named_groups;
+const re2::Map<re2::String, int>& RE2::NamedCapturingGroups() const {
+  re2::internal::call_once(named_groups_once_, [](const RE2* re) {
+    if (re->suffix_regexp_)
+      re->named_groups_.reset(re->suffix_regexp_->NamedCaptures());
   }, this);
-  return *named_groups_;
+  return named_groups_ ? *named_groups_ : *empty_named_groups();
 }
 
 // Returns group_names_, computing it if needed.
-const std::map<int, std::string>& RE2::CapturingGroupNames() const {
-  std::call_once(group_names_once_, [](const RE2* re) {
-    if (re->suffix_regexp_ != NULL)
-      re->group_names_ = re->suffix_regexp_->CaptureNames();
-    if (re->group_names_ == NULL)
-      re->group_names_ = empty_group_names;
+const re2::Map<int, re2::String>& RE2::CapturingGroupNames() const {
+  re2::internal::call_once(group_names_once_, [](const RE2* re) {
+    if (re->suffix_regexp_)
+      re->group_names_.reset(re->suffix_regexp_->CaptureNames());
   }, this);
-  return *group_names_;
+  return group_names_ ? *group_names_ : *empty_group_names();
 }
 
 /***** Convenience interfaces *****/
 
-bool RE2::FullMatchN(const StringPiece& text, const RE2& re,
+bool RE2::FullMatchN(re2::StringView text, const RE2& re,
                      const Arg* const args[], int n) {
+  if (n == 0) return re.Match(text, 0, text.size(), ANCHOR_BOTH, NULL, 0);
   return re.DoMatch(text, ANCHOR_BOTH, NULL, args, n);
 }
 
-bool RE2::PartialMatchN(const StringPiece& text, const RE2& re,
+bool RE2::PartialMatchN(re2::StringView text, const RE2& re,
                         const Arg* const args[], int n) {
+  if (n == 0) return re.Match(text, 0, text.size(), UNANCHORED, NULL, 0);
   return re.DoMatch(text, UNANCHORED, NULL, args, n);
 }
 
-bool RE2::ConsumeN(StringPiece* input, const RE2& re,
+bool RE2::ConsumeN(re2::StringView* input, const RE2& re,
                    const Arg* const args[], int n) {
   size_t consumed;
   if (re.DoMatch(*input, ANCHOR_START, &consumed, args, n)) {
@@ -401,7 +423,7 @@ bool RE2::ConsumeN(StringPiece* input, const RE2& re,
   }
 }
 
-bool RE2::FindAndConsumeN(StringPiece* input, const RE2& re,
+bool RE2::FindAndConsumeN(re2::StringView* input, const RE2& re,
                           const Arg* const args[], int n) {
   size_t consumed;
   if (re.DoMatch(*input, UNANCHORED, &consumed, args, n)) {
@@ -412,50 +434,47 @@ bool RE2::FindAndConsumeN(StringPiece* input, const RE2& re,
   }
 }
 
-bool RE2::Replace(std::string* str,
+bool RE2::Replace(re2::String* str,
                   const RE2& re,
-                  const StringPiece& rewrite) {
-  StringPiece vec[kVecSize];
+                  re2::StringView rewrite) {
+  re2::StringView vec[kVecSize];
   int nvec = 1 + MaxSubmatch(rewrite);
   if (nvec > 1 + re.NumberOfCapturingGroups())
     return false;
-  if (nvec > static_cast<int>(arraysize(vec)))
+  if (nvec > static_cast<int>(RE2_ARRAYSIZE(vec)))
     return false;
   if (!re.Match(*str, 0, str->size(), UNANCHORED, vec, nvec))
     return false;
 
-  std::string s;
+  re2::String s;
   if (!re.Rewrite(&s, rewrite, vec, nvec))
     return false;
 
-  assert(vec[0].data() >= str->data());
-  assert(vec[0].data() + vec[0].size() <= str->data() + str->size());
+  RE2_DCHECK_GE(vec[0].data(), str->data());
+  RE2_DCHECK_LE(vec[0].data() + vec[0].size(), str->data() + str->size());
   str->replace(vec[0].data() - str->data(), vec[0].size(), s);
   return true;
 }
 
-int RE2::GlobalReplace(std::string* str,
+int RE2::GlobalReplace(re2::String* str,
                        const RE2& re,
-                       const StringPiece& rewrite) {
-  StringPiece vec[kVecSize];
+                       re2::StringView rewrite) {
+  re2::StringView vec[kVecSize];
   int nvec = 1 + MaxSubmatch(rewrite);
   if (nvec > 1 + re.NumberOfCapturingGroups())
     return false;
-  if (nvec > static_cast<int>(arraysize(vec)))
+  if (nvec > static_cast<int>(RE2_ARRAYSIZE(vec)))
     return false;
 
   const char* p = str->data();
   const char* ep = p + str->size();
   const char* lastend = NULL;
-  std::string out;
+  re2::String out;
   int count = 0;
-#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-  // Iterate just once when fuzzing. Otherwise, we easily get bogged down
-  // and coverage is unlikely to improve despite significant expense.
-  while (p == str->data()) {
-#else
   while (p <= ep) {
-#endif
+    if (maximum_global_replace_count != -1 &&
+        count >= maximum_global_replace_count)
+      break;
     if (!re.Match(*str, static_cast<size_t>(p - str->data()),
                   str->size(), UNANCHORED, vec, nvec))
       break;
@@ -507,15 +526,15 @@ int RE2::GlobalReplace(std::string* str,
   return count;
 }
 
-bool RE2::Extract(const StringPiece& text,
+bool RE2::Extract(re2::StringView text,
                   const RE2& re,
-                  const StringPiece& rewrite,
-                  std::string* out) {
-  StringPiece vec[kVecSize];
+                  re2::StringView rewrite,
+                  re2::String* out) {
+  re2::StringView vec[kVecSize];
   int nvec = 1 + MaxSubmatch(rewrite);
   if (nvec > 1 + re.NumberOfCapturingGroups())
     return false;
-  if (nvec > static_cast<int>(arraysize(vec)))
+  if (nvec > static_cast<int>(RE2_ARRAYSIZE(vec)))
     return false;
   if (!re.Match(text, 0, text.size(), UNANCHORED, vec, nvec))
     return false;
@@ -524,8 +543,8 @@ bool RE2::Extract(const StringPiece& text,
   return re.Rewrite(out, rewrite, vec, nvec);
 }
 
-std::string RE2::QuoteMeta(const StringPiece& unquoted) {
-  std::string result;
+re2::String RE2::QuoteMeta(re2::StringView unquoted) {
+  re2::String result;
   result.reserve(unquoted.size() << 1);
 
   // Escape any ascii character not in [A-Za-z_0-9].
@@ -562,9 +581,9 @@ std::string RE2::QuoteMeta(const StringPiece& unquoted) {
   return result;
 }
 
-bool RE2::PossibleMatchRange(std::string* min, std::string* max,
+bool RE2::PossibleMatchRange(re2::String* min, re2::String* max,
                              int maxlen) const {
-  if (prog_ == NULL)
+  if (!prog_)
     return false;
 
   int n = static_cast<int>(prefix_.size());
@@ -584,7 +603,7 @@ bool RE2::PossibleMatchRange(std::string* min, std::string* max,
   }
 
   // Add to prefix min max using PossibleMatchRange on regexp.
-  std::string dmin, dmax;
+  re2::String dmin, dmax;
   maxlen -= n;
   if (maxlen > 0 && prog_->PossibleMatchRange(&dmin, &dmax, maxlen)) {
     min->append(dmin);
@@ -623,28 +642,28 @@ static int ascii_strcasecmp(const char* a, const char* b, size_t len) {
 
 /***** Actual matching and rewriting code *****/
 
-bool RE2::Match(const StringPiece& text,
+bool RE2::Match(re2::StringView text,
                 size_t startpos,
                 size_t endpos,
                 Anchor re_anchor,
-                StringPiece* submatch,
+                re2::StringView* submatch,
                 int nsubmatch) const {
   if (!ok()) {
     if (options_.log_errors())
-      LOG(ERROR) << "Invalid RE2: " << *error_;
+      RE2_LOG(ERROR) << "Invalid RE2: " << error();
     return false;
   }
 
   if (startpos > endpos || endpos > text.size()) {
     if (options_.log_errors())
-      LOG(ERROR) << "RE2: invalid startpos, endpos pair. ["
-                 << "startpos: " << startpos << ", "
-                 << "endpos: " << endpos << ", "
-                 << "text size: " << text.size() << "]";
+      RE2_LOG(ERROR) << "RE2: invalid startpos, endpos pair. ["
+                      << "startpos: " << startpos << ", "
+                      << "endpos: " << endpos << ", "
+                      << "text size: " << text.size() << "]";
     return false;
   }
 
-  StringPiece subtext = text;
+  re2::StringView subtext = text;
   subtext.remove_prefix(startpos);
   subtext.remove_suffix(text.size() - endpos);
 
@@ -652,8 +671,8 @@ bool RE2::Match(const StringPiece& text,
 
   // Don't ask for the location if we won't use it.
   // SearchDFA can do extra optimizations in that case.
-  StringPiece match;
-  StringPiece* matchp = &match;
+  re2::StringView match;
+  re2::StringView* matchp = &match;
   if (nsubmatch == 0)
     matchp = NULL;
 
@@ -676,17 +695,17 @@ bool RE2::Match(const StringPiece& text,
 
   // Check for the required prefix, if any.
   size_t prefixlen = 0;
-  if (!prefix_.empty()) {
+  if (!prefix_view_.empty()) {
     if (startpos != 0)
       return false;
-    prefixlen = prefix_.size();
+    prefixlen = prefix_view_.size();
     if (prefixlen > subtext.size())
       return false;
     if (prefix_foldcase_) {
-      if (ascii_strcasecmp(&prefix_[0], subtext.data(), prefixlen) != 0)
+      if (ascii_strcasecmp(prefix_view_.data(), subtext.data(), prefixlen) != 0)
         return false;
     } else {
-      if (memcmp(&prefix_[0], subtext.data(), prefixlen) != 0)
+      if (memcmp(prefix_view_.data(), subtext.data(), prefixlen) != 0)
         return false;
     }
     subtext.remove_prefix(prefixlen);
@@ -700,17 +719,31 @@ bool RE2::Match(const StringPiece& text,
       longest_match_ ? Prog::kLongestMatch : Prog::kFirstMatch;
 
   bool can_one_pass = is_one_pass_ && ncap <= Prog::kMaxOnePassCapture;
-  bool can_bit_state = prog_->CanBitState();
-  size_t bit_state_text_max_size = prog_->bit_state_text_max_size();
-
 #ifdef RE2_HAVE_THREAD_LOCAL
   hooks::context = this;
 #endif
+  // The usual anchored capture match needs no DFA/BitState bookkeeping.
+  // Use exactly the same OnePass selection criteria as the general path.
+  if (can_one_pass && (re_anchor == ANCHOR_BOTH || re_anchor == ANCHOR_START) &&
+      text.size() <= 4096 && (ncap > 1 || text.size() <= 16)) {
+    Prog::MatchKind onepass_kind =
+        re_anchor == ANCHOR_BOTH ? Prog::kFullMatch : kind;
+    if (!prog_->SearchOnePass(subtext, text, Prog::kAnchored, onepass_kind,
+                             submatch, ncap)) return false;
+    if (prefixlen > 0 && nsubmatch > 0)
+      submatch[0] = re2::StringView(submatch[0].data() - prefixlen,
+                                  submatch[0].size() + prefixlen);
+    for (int i = ncap; i < nsubmatch; ++i) submatch[i] = re2::StringView();
+    return true;
+  }
+  bool can_bit_state = prog_->CanBitState();
+  size_t bit_state_text_max_size = prog_->bit_state_text_max_size();
+
   bool dfa_failed = false;
   bool skipped_test = false;
   switch (re_anchor) {
     default:
-      LOG(DFATAL) << "Unexpected re_anchor value: " << re_anchor;
+      RE2_LOG(DFATAL) << "Unexpected re_anchor value: " << re_anchor;
       return false;
 
     case UNANCHORED: {
@@ -728,11 +761,11 @@ bool RE2::Match(const StringPiece& text,
                              Prog::kLongestMatch, matchp, &dfa_failed, NULL)) {
           if (dfa_failed) {
             if (options_.log_errors())
-              LOG(ERROR) << "DFA out of memory: "
-                         << "pattern length " << pattern_->size() << ", "
-                         << "program size " << prog->size() << ", "
-                         << "list count " << prog->list_count() << ", "
-                         << "bytemap range " << prog->bytemap_range();
+              RE2_LOG(ERROR) << "DFA out of memory: "
+                              << "pattern length " << pattern_->size() << ", "
+                              << "program size " << prog->size() << ", "
+                              << "list count " << prog->list_count() << ", "
+                              << "bytemap range " << prog->bytemap_range();
             // Fall back to NFA below.
             skipped_test = true;
             break;
@@ -748,11 +781,11 @@ bool RE2::Match(const StringPiece& text,
                             matchp, &dfa_failed, NULL)) {
         if (dfa_failed) {
           if (options_.log_errors())
-            LOG(ERROR) << "DFA out of memory: "
-                       << "pattern length " << pattern_->size() << ", "
-                       << "program size " << prog_->size() << ", "
-                       << "list count " << prog_->list_count() << ", "
-                       << "bytemap range " << prog_->bytemap_range();
+            RE2_LOG(ERROR) << "DFA out of memory: "
+                            << "pattern length " << pattern_->size() << ", "
+                            << "program size " << prog_->size() << ", "
+                            << "list count " << prog_->list_count() << ", "
+                            << "bytemap range " << prog_->bytemap_range();
           // Fall back to NFA below.
           skipped_test = true;
           break;
@@ -774,17 +807,17 @@ bool RE2::Match(const StringPiece& text,
                            Prog::kLongestMatch, &match, &dfa_failed, NULL)) {
         if (dfa_failed) {
           if (options_.log_errors())
-            LOG(ERROR) << "DFA out of memory: "
-                       << "pattern length " << pattern_->size() << ", "
-                       << "program size " << prog->size() << ", "
-                       << "list count " << prog->list_count() << ", "
-                       << "bytemap range " << prog->bytemap_range();
+            RE2_LOG(ERROR) << "DFA out of memory: "
+                            << "pattern length " << pattern_->size() << ", "
+                            << "program size " << prog->size() << ", "
+                            << "list count " << prog->list_count() << ", "
+                            << "bytemap range " << prog->bytemap_range();
           // Fall back to NFA below.
           skipped_test = true;
           break;
         }
         if (options_.log_errors())
-          LOG(ERROR) << "SearchDFA inconsistency";
+          RE2_LOG(ERROR) << "SearchDFA inconsistency";
         return false;
       }
       break;
@@ -817,11 +850,11 @@ bool RE2::Match(const StringPiece& text,
                             &match, &dfa_failed, NULL)) {
         if (dfa_failed) {
           if (options_.log_errors())
-            LOG(ERROR) << "DFA out of memory: "
-                       << "pattern length " << pattern_->size() << ", "
-                       << "program size " << prog_->size() << ", "
-                       << "list count " << prog_->list_count() << ", "
-                       << "bytemap range " << prog_->bytemap_range();
+            RE2_LOG(ERROR) << "DFA out of memory: "
+                            << "pattern length " << pattern_->size() << ", "
+                            << "program size " << prog_->size() << ", "
+                            << "list count " << prog_->list_count() << ", "
+                            << "bytemap range " << prog_->bytemap_range();
           // Fall back to NFA below.
           skipped_test = true;
           break;
@@ -836,7 +869,7 @@ bool RE2::Match(const StringPiece& text,
     if (ncap == 1)
       submatch[0] = match;
   } else {
-    StringPiece subtext1;
+    re2::StringView subtext1;
     if (skipped_test) {
       // DFA ran out of memory or was skipped:
       // need to search in entire original text.
@@ -853,20 +886,20 @@ bool RE2::Match(const StringPiece& text,
     if (can_one_pass && anchor != Prog::kUnanchored) {
       if (!prog_->SearchOnePass(subtext1, text, anchor, kind, submatch, ncap)) {
         if (!skipped_test && options_.log_errors())
-          LOG(ERROR) << "SearchOnePass inconsistency";
+          RE2_LOG(ERROR) << "SearchOnePass inconsistency";
         return false;
       }
     } else if (can_bit_state && subtext1.size() <= bit_state_text_max_size) {
       if (!prog_->SearchBitState(subtext1, text, anchor,
                                  kind, submatch, ncap)) {
         if (!skipped_test && options_.log_errors())
-          LOG(ERROR) << "SearchBitState inconsistency";
+          RE2_LOG(ERROR) << "SearchBitState inconsistency";
         return false;
       }
     } else {
       if (!prog_->SearchNFA(subtext1, text, anchor, kind, submatch, ncap)) {
         if (!skipped_test && options_.log_errors())
-          LOG(ERROR) << "SearchNFA inconsistency";
+          RE2_LOG(ERROR) << "SearchNFA inconsistency";
         return false;
       }
     }
@@ -874,24 +907,24 @@ bool RE2::Match(const StringPiece& text,
 
   // Adjust overall match for required prefix that we stripped off.
   if (prefixlen > 0 && nsubmatch > 0)
-    submatch[0] = StringPiece(submatch[0].data() - prefixlen,
-                              submatch[0].size() + prefixlen);
+    submatch[0] = re2::StringView(submatch[0].data() - prefixlen,
+                                    submatch[0].size() + prefixlen);
 
   // Zero submatches that don't exist in the regexp.
   for (int i = ncap; i < nsubmatch; i++)
-    submatch[i] = StringPiece();
+    submatch[i] = re2::StringView();
   return true;
 }
 
-// Internal matcher - like Match() but takes Args not StringPieces.
-bool RE2::DoMatch(const StringPiece& text,
+// Internal matcher - like Match() but takes Args not string_views.
+bool RE2::DoMatch(re2::StringView text,
                   Anchor re_anchor,
                   size_t* consumed,
                   const Arg* const* args,
                   int n) const {
   if (!ok()) {
     if (options_.log_errors())
-      LOG(ERROR) << "Invalid RE2: " << *error_;
+      RE2_LOG(ERROR) << "Invalid RE2: " << error();
     return false;
   }
 
@@ -900,26 +933,17 @@ bool RE2::DoMatch(const StringPiece& text,
     return false;
   }
 
-  // Count number of capture groups needed.
-  int nvec;
+  // No capture storage is needed for the common boolean-only match.
   if (n == 0 && consumed == NULL)
-    nvec = 0;
-  else
-    nvec = n+1;
+    return Match(text, 0, text.size(), re_anchor, NULL, 0);
 
-  StringPiece* vec;
-  StringPiece stkvec[kVecSize];
-  StringPiece* heapvec = NULL;
+  // Count number of capture groups needed.
+  const int nvec = n+1;
 
-  if (nvec <= static_cast<int>(arraysize(stkvec))) {
-    vec = stkvec;
-  } else {
-    vec = new StringPiece[nvec];
-    heapvec = vec;
-  }
+  re2::internal::FixedArray<re2::StringView, kVecSize> vec_storage(nvec);
+  re2::StringView* vec = vec_storage.data();
 
   if (!Match(text, 0, text.size(), re_anchor, vec, nvec)) {
-    delete[] heapvec;
     return false;
   }
 
@@ -928,28 +952,25 @@ bool RE2::DoMatch(const StringPiece& text,
 
   if (n == 0 || args == NULL) {
     // We are not interested in results
-    delete[] heapvec;
     return true;
   }
 
   // If we got here, we must have matched the whole pattern.
   for (int i = 0; i < n; i++) {
-    const StringPiece& s = vec[i+1];
+    re2::StringView s = vec[i+1];
     if (!args[i]->Parse(s.data(), s.size())) {
       // TODO: Should we indicate what the error was?
-      delete[] heapvec;
       return false;
     }
   }
 
-  delete[] heapvec;
   return true;
 }
 
 // Checks that the rewrite string is well-formed with respect to this
 // regular expression.
-bool RE2::CheckRewriteString(const StringPiece& rewrite,
-                             std::string* error) const {
+bool RE2::CheckRewriteString(re2::StringView rewrite,
+                             re2::String* error) const {
   int max_token = -1;
   for (const char *s = rewrite.data(), *end = s + rewrite.size();
        s < end; s++) {
@@ -965,7 +986,7 @@ bool RE2::CheckRewriteString(const StringPiece& rewrite,
     if (c == '\\') {
       continue;
     }
-    if (!isdigit(c)) {
+    if (!re2::internal::ascii_isdigit(c)) {
       *error = "Rewrite schema error: "
                "'\\' must be followed by a digit or '\\'.";
       return false;
@@ -977,7 +998,7 @@ bool RE2::CheckRewriteString(const StringPiece& rewrite,
   }
 
   if (max_token > NumberOfCapturingGroups()) {
-    *error = StringPrintf(
+    *error = re2::internal::StrFormat(
         "Rewrite schema requests %d matches, but the regexp only has %d "
         "parenthesized subexpressions.",
         max_token, NumberOfCapturingGroups());
@@ -988,14 +1009,14 @@ bool RE2::CheckRewriteString(const StringPiece& rewrite,
 
 // Returns the maximum submatch needed for the rewrite to be done by Replace().
 // E.g. if rewrite == "foo \\2,\\1", returns 2.
-int RE2::MaxSubmatch(const StringPiece& rewrite) {
+int RE2::MaxSubmatch(re2::StringView rewrite) {
   int max = 0;
   for (const char *s = rewrite.data(), *end = s + rewrite.size();
        s < end; s++) {
     if (*s == '\\') {
       s++;
       int c = (s < end) ? *s : -1;
-      if (isdigit(c)) {
+      if (re2::internal::ascii_isdigit(c)) {
         int n = (c - '0');
         if (n > max)
           max = n;
@@ -1005,11 +1026,11 @@ int RE2::MaxSubmatch(const StringPiece& rewrite) {
   return max;
 }
 
-// Append the "rewrite" string, with backslash subsitutions from "vec",
+// Append the "rewrite" string, with backslash substitutions from "vec",
 // to string "out".
-bool RE2::Rewrite(std::string* out,
-                  const StringPiece& rewrite,
-                  const StringPiece* vec,
+bool RE2::Rewrite(re2::String* out,
+                  re2::StringView rewrite,
+                  const re2::StringView* vec,
                   int veclen) const {
   for (const char *s = rewrite.data(), *end = s + rewrite.size();
        s < end; s++) {
@@ -1019,23 +1040,23 @@ bool RE2::Rewrite(std::string* out,
     }
     s++;
     int c = (s < end) ? *s : -1;
-    if (isdigit(c)) {
+    if (re2::internal::ascii_isdigit(c)) {
       int n = (c - '0');
       if (n >= veclen) {
         if (options_.log_errors()) {
-          LOG(ERROR) << "invalid substitution \\" << n
-                     << " from " << veclen << " groups";
+          RE2_LOG(ERROR) << "invalid substitution \\" << n
+                          << " from " << veclen << " groups";
         }
         return false;
       }
-      StringPiece snip = vec[n];
+      re2::StringView snip = vec[n];
       if (!snip.empty())
         out->append(snip.data(), snip.size());
     } else if (c == '\\') {
       out->push_back('\\');
     } else {
       if (options_.log_errors())
-        LOG(ERROR) << "invalid rewrite pattern: " << rewrite.data();
+        RE2_LOG(ERROR) << "invalid rewrite pattern: " << rewrite;
       return false;
     }
   }
@@ -1053,16 +1074,18 @@ bool Parse(const char* str, size_t n, void* dest) {
 }
 
 template <>
-bool Parse(const char* str, size_t n, std::string* dest) {
+bool Parse(const char* str, size_t n, re2::String* dest) {
   if (dest == NULL) return true;
-  dest->assign(str, n);
+  if (n > dest->max_size()) return false;
+  if (n == 0) dest->clear();
+  else dest->assign(str, n);
   return true;
 }
 
 template <>
-bool Parse(const char* str, size_t n, StringPiece* dest) {
+bool Parse(const char* str, size_t n, re2::StringView* dest) {
   if (dest == NULL) return true;
-  *dest = StringPiece(str, n);
+  *dest = re2::StringView(str, n);
   return true;
 }
 
@@ -1100,13 +1123,13 @@ static const char* TerminateNumber(char* buf, size_t nbuf, const char* str,
                                    size_t* np, bool accept_spaces) {
   size_t n = *np;
   if (n == 0) return "";
-  if (n > 0 && isspace(*str)) {
+  if (n > 0 && re2::internal::ascii_isspace(*str)) {
     // We are less forgiving than the strtoxxx() routines and do not
     // allow leading spaces. We do allow leading spaces for floats.
     if (!accept_spaces) {
       return "";
     }
-    while (n > 0 && isspace(*str)) {
+    while (n > 0 && re2::internal::ascii_isspace(*str)) {
       n--;
       str++;
     }
@@ -1182,8 +1205,25 @@ bool Parse(const char* str, size_t n, double* dest) {
   return true;
 }
 
+// Integral from_chars is header-only. The common decimal case needs neither
+// a NUL-terminated copy nor locale/errno handling. Preserve strto*'s leading '+'.
+template <class T>
+static bool ParseDecimal(const char* str, size_t n, T* dest) {
+  if (n == 0) return false;
+  if (*str == '+') {
+    ++str; --n;
+    if (n == 0 || !re2::internal::ascii_isdigit(*str)) return false;
+  }
+  T value;
+  auto result = std::from_chars(str, str+n, value, 10);
+  if (result.ec != std::errc() || result.ptr != str+n) return false;
+  if (dest != NULL) *dest = value;
+  return true;
+}
+
 template <>
 bool Parse(const char* str, size_t n, long* dest, int radix) {
+  if (radix == 10) return ParseDecimal(str, n, dest);
   if (n == 0) return false;
   char buf[kMaxNumberLength+1];
   str = TerminateNumber(buf, sizeof buf, str, &n, false);
@@ -1199,6 +1239,7 @@ bool Parse(const char* str, size_t n, long* dest, int radix) {
 
 template <>
 bool Parse(const char* str, size_t n, unsigned long* dest, int radix) {
+  if (radix == 10) return ParseDecimal(str, n, dest);
   if (n == 0) return false;
   char buf[kMaxNumberLength+1];
   str = TerminateNumber(buf, sizeof buf, str, &n, false);
@@ -1260,6 +1301,7 @@ bool Parse(const char* str, size_t n, unsigned int* dest, int radix) {
 
 template <>
 bool Parse(const char* str, size_t n, long long* dest, int radix) {
+  if (radix == 10) return ParseDecimal(str, n, dest);
   if (n == 0) return false;
   char buf[kMaxNumberLength+1];
   str = TerminateNumber(buf, sizeof buf, str, &n, false);
@@ -1275,6 +1317,7 @@ bool Parse(const char* str, size_t n, long long* dest, int radix) {
 
 template <>
 bool Parse(const char* str, size_t n, unsigned long long* dest, int radix) {
+  if (radix == 10) return ParseDecimal(str, n, dest);
   if (n == 0) return false;
   char buf[kMaxNumberLength+1];
   str = TerminateNumber(buf, sizeof buf, str, &n, false);

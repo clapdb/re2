@@ -2,8 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include "util/test.h"
-#include "util/logging.h"
+#include "re2/testing/support.h"
 #include "re2/regexp.h"
 #include "re2/walker-inl.h"
 
@@ -21,7 +20,7 @@ class NullWalker : public Regexp::Walker<bool> {
   virtual bool ShortVisit(Regexp* re, bool a) {
     // Should never be called: we use Walk(), not WalkExponential().
 #ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-    LOG(DFATAL) << "NullWalker::ShortVisit called";
+    RE2_LOG(DFATAL) << "NullWalker::ShortVisit called";
 #endif
     return a;
   }

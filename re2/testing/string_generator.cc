@@ -6,19 +6,21 @@
 // maxlen letters using the set of letters in alpha.
 // Fetch strings using a Java-like Next()/HasNext() interface.
 
+#include "re2/testing/string_generator.h"
+
 #include <stddef.h>
 #include <stdint.h>
+
+#include <random>
 #include <string>
 #include <vector>
 
-#include "util/test.h"
-#include "util/logging.h"
-#include "re2/testing/string_generator.h"
+#include "re2/testing/support.h"
 
 namespace re2 {
 
 StringGenerator::StringGenerator(int maxlen,
-                                 const std::vector<std::string>& alphabet)
+                                 const re2::Vector<re2::String>& alphabet)
     : maxlen_(maxlen), alphabet_(alphabet),
       generate_null_(false),
       random_(false), nrandom_(0) {
@@ -81,11 +83,11 @@ bool StringGenerator::RandomDigits() {
 // currently described by digits_.  Calls IncrementDigits
 // after computing the string, so that it knows the answer
 // for subsequent HasNext() calls.
-const StringPiece& StringGenerator::Next() {
+re2::StringView StringGenerator::Next() {
   RE2_CHECK(hasnext_);
   if (generate_null_) {
     generate_null_ = false;
-    sp_ = StringPiece();
+    sp_ = re2::StringView();
     return sp_;
   }
   s_.clear();
@@ -111,13 +113,13 @@ void StringGenerator::GenerateNULL() {
   hasnext_ = true;
 }
 
-std::string DeBruijnString(int n) {
+re2::String DeBruijnString(int n) {
   RE2_CHECK_GE(n, 1);
   RE2_CHECK_LE(n, 29);
   const size_t size = size_t{1} << static_cast<size_t>(n);
   const size_t mask = size - 1;
-  std::vector<bool> did(size, false);
-  std::string s;
+  re2::Vector<bool> did(size, false);
+  re2::String s;
   s.reserve(static_cast<size_t>(n) + size);
   for (size_t i = 0; i < static_cast<size_t>(n - 1); i++)
     s += '0';

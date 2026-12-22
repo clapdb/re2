@@ -15,44 +15,40 @@
 
 #include <stack>
 
-#include "util/logging.h"
+#include "re2/support.h"
 #include "re2/regexp.h"
 
 namespace re2 {
 
-template<typename T> struct WalkState;
+template<typename T, typename Result> struct WalkState;
 
-template<typename T> class Regexp::Walker {
+template<typename T, typename Result> class Regexp::Walker {
  public:
   Walker();
   virtual ~Walker();
 
   // Virtual method called before visiting re's children.
-  // PreVisit passes ownership of its return value to its caller.
-  // The Arg* that PreVisit returns will be passed to PostVisit as pre_arg
-  // and passed to the child PreVisits and PostVisits as parent_arg.
-  // At the top-most Regexp, parent_arg is arg passed to walk.
-  // If PreVisit sets *stop to true, the walk does not recurse
-  // into the children.  Instead it behaves as though the return
-  // value from PreVisit is the return value from PostVisit.
-  // The default PreVisit returns parent_arg.
+  // The return value becomes pre_arg for PostVisit and parent_arg for
+  // children. If stop is set, SkipChildren supplies the result for this node.
   virtual T PreVisit(Regexp* re, T parent_arg, bool* stop);
+  virtual Result SkipChildren(Regexp* re, T pre_arg);
 
   // Virtual method called after visiting re's children.
   // The pre_arg is the T that PreVisit returned.
-  // The child_args is a vector of the T that the child PostVisits returned.
+  // The child_args array holds results from the child PostVisits.
   // PostVisit takes ownership of pre_arg.
-  // PostVisit takes ownership of the Ts
-  // in *child_args, but not the vector itself.
+  // PostVisit may move results out of child_args. Each slot is destroyed
+  // when its frame is popped. For a raw pointer result the caller still
+  // defines the pointee ownership.
   // PostVisit passes ownership of its return value
   // to its caller.
-  // The default PostVisit simply returns pre_arg.
-  virtual T PostVisit(Regexp* re, T parent_arg, T pre_arg,
-                      T* child_args, int nchild_args);
+  // The default PostVisit returns pre_arg when Result is T.
+  virtual Result PostVisit(Regexp* re, T parent_arg, T pre_arg,
+                           Result* child_args, int nchild_args);
 
-  // Virtual method called to copy a T,
+  // Copies or retains a result
   // when Walk notices that more than one child is the same re.
-  virtual T Copy(T arg);
+  virtual Result Copy(const Result& arg);
 
   // Virtual method called to do a "quick visit" of the re,
   // but not its children.  Only called once the visit budget
@@ -62,12 +58,12 @@ template<typename T> class Regexp::Walker {
   // This function is (hopefully) only called by
   // WalkExponential, but must be implemented by all clients,
   // just in case.
-  virtual T ShortVisit(Regexp* re, T parent_arg) = 0;
+  virtual Result ShortVisit(Regexp* re, T parent_arg) = 0;
 
   // Walks over a regular expression.
   // Top_arg is passed as parent_arg to PreVisit and PostVisit of re.
-  // Returns the T returned by PostVisit on re.
-  T Walk(Regexp* re, T top_arg);
+  // Returns the result for re.
+  Result Walk(Regexp* re, T top_arg);
 
   // Like Walk, but doesn't use Copy.  This can lead to
   // exponential runtimes on cross-linked Regexps like the
@@ -77,7 +73,7 @@ template<typename T> class Regexp::Walker {
   // If the walk *is* cut off early, ShortVisit(re)
   // will be called on regexps that cannot be fully
   // visited rather than calling PreVisit/PostVisit.
-  T WalkExponential(Regexp* re, T top_arg, int max_visits);
+  Result WalkExponential(Regexp* re, T top_arg, int max_visits);
 
   // Clears the stack.  Should never be necessary, since
   // Walk always enters and exits with an empty stack.
@@ -89,86 +85,99 @@ template<typename T> class Regexp::Walker {
 
  private:
   // Walk state for the entire traversal.
-  std::stack<WalkState<T>> stack_;
+  std::stack<WalkState<T, Result>, re2::Vector<WalkState<T, Result>>> stack_;
   bool stopped_early_;
   int max_visits_;
 
-  T WalkInternal(Regexp* re, T top_arg, bool use_copy);
+  Result WalkInternal(Regexp* re, T top_arg, bool use_copy);
 
   Walker(const Walker&) = delete;
   Walker& operator=(const Walker&) = delete;
 };
 
-template<typename T> T Regexp::Walker<T>::PreVisit(Regexp* re,
-                                                   T parent_arg,
-                                                   bool* stop) {
+template<typename T, typename Result>
+T Regexp::Walker<T, Result>::PreVisit(Regexp*, T parent_arg, bool*) {
   return parent_arg;
 }
 
-template<typename T> T Regexp::Walker<T>::PostVisit(Regexp* re,
-                                                    T parent_arg,
-                                                    T pre_arg,
-                                                    T* child_args,
-                                                    int nchild_args) {
-  return pre_arg;
+template<typename T, typename Result>
+Result Regexp::Walker<T, Result>::SkipChildren(Regexp*, T pre_arg) {
+  if constexpr (std::is_same_v<T, Result>) {
+    return pre_arg;
+  } else {
+    return {};
+  }
 }
 
-template<typename T> T Regexp::Walker<T>::Copy(T arg) {
-  return arg;
+template<typename T, typename Result>
+Result Regexp::Walker<T, Result>::PostVisit(Regexp*, T, T pre_arg, Result*, int) {
+  if constexpr (std::is_same_v<T, Result>) {
+    return pre_arg;
+  } else {
+    return {};
+  }
+}
+
+template<typename T, typename Result>
+Result Regexp::Walker<T, Result>::Copy(const Result& arg) {
+  if constexpr (std::is_copy_constructible_v<Result>) {
+    return arg;
+  } else {
+    // A walker with move-only results must supply Copy or use WalkExponential.
+    abort();
+  }
 }
 
 // State about a single level in the traversal.
-template<typename T> struct WalkState {
+template<typename T, typename Result> struct WalkState {
   WalkState(Regexp* re, T parent)
     : re(re),
       n(-1),
-      parent_arg(parent),
-      child_args(NULL) { }
+      parent_arg(parent) { }
 
   Regexp* re;  // The regexp
   int n;  // The index of the next child to process; -1 means need to PreVisit
   T parent_arg;  // Accumulated arguments.
-  T pre_arg;
-  T child_arg;  // One-element buffer for child_args.
-  T* child_args;
+  T pre_arg{};
+  Result child_arg{};  // One-element buffer for child_args.
+  internal::ArrayOwner<Result> child_args;
 };
 
-template<typename T> Regexp::Walker<T>::Walker() {
+template<typename T, typename Result> Regexp::Walker<T, Result>::Walker() {
   stopped_early_ = false;
 }
 
-template<typename T> Regexp::Walker<T>::~Walker() {
+template<typename T, typename Result> Regexp::Walker<T, Result>::~Walker() {
   Reset();
 }
 
 // Clears the stack.  Should never be necessary, since
 // Walk always enters and exits with an empty stack.
 // Logs DFATAL if stack is not already clear.
-template<typename T> void Regexp::Walker<T>::Reset() {
+template<typename T, typename Result> void Regexp::Walker<T, Result>::Reset() {
   if (!stack_.empty()) {
-    LOG(DFATAL) << "Stack not empty.";
+    RE2_LOG(DFATAL) << "Stack not empty.";
     while (!stack_.empty()) {
-      if (stack_.top().re->nsub_ > 1)
-        delete[] stack_.top().child_args;
       stack_.pop();
     }
   }
 }
 
-template<typename T> T Regexp::Walker<T>::WalkInternal(Regexp* re, T top_arg,
-                                                       bool use_copy) {
+template<typename T, typename Result>
+Result Regexp::Walker<T, Result>::WalkInternal(Regexp* re, T top_arg, bool use_copy) {
   Reset();
 
   if (re == NULL) {
-    LOG(DFATAL) << "Walk NULL";
-    return top_arg;
+    RE2_LOG(DFATAL) << "Walk NULL";
+    if constexpr (std::is_same_v<T, Result>) return top_arg;
+    return {};
   }
 
-  stack_.push(WalkState<T>(re, top_arg));
+  stack_.push(WalkState<T, Result>(re, top_arg));
 
-  WalkState<T>* s;
+  WalkState<T, Result>* s;
   for (;;) {
-    T t;
+    Result t;
     s = &stack_.top();
     re = s->re;
     switch (s->n) {
@@ -181,34 +190,30 @@ template<typename T> T Regexp::Walker<T>::WalkInternal(Regexp* re, T top_arg,
         bool stop = false;
         s->pre_arg = PreVisit(re, s->parent_arg, &stop);
         if (stop) {
-          t = s->pre_arg;
+          t = SkipChildren(re, s->pre_arg);
           break;
         }
         s->n = 0;
-        s->child_args = NULL;
-        if (re->nsub_ == 1)
-          s->child_args = &s->child_arg;
-        else if (re->nsub_ > 1)
-          s->child_args = new T[re->nsub_];
-        FALLTHROUGH_INTENDED;
+        if (re->nsub_ > 1)
+          s->child_args.reset(new Result[re->nsub_]);
+        [[fallthrough]];
       }
       default: {
         if (re->nsub_ > 0) {
           Regexp** sub = re->sub();
           if (s->n < re->nsub_) {
             if (use_copy && s->n > 0 && sub[s->n - 1] == sub[s->n]) {
-              s->child_args[s->n] = Copy(s->child_args[s->n - 1]);
+              s->child_args.get()[s->n] = Copy(s->child_args.get()[s->n - 1]);
               s->n++;
             } else {
-              stack_.push(WalkState<T>(sub[s->n], s->pre_arg));
+              stack_.push(WalkState<T, Result>(sub[s->n], s->pre_arg));
             }
             continue;
           }
         }
 
-        t = PostVisit(re, s->parent_arg, s->pre_arg, s->child_args, s->n);
-        if (re->nsub_ > 1)
-          delete[] s->child_args;
+        t = PostVisit(re, s->parent_arg, s->pre_arg,
+                      re->nsub_ == 1 ? &s->child_arg : s->child_args.get(), s->n);
         break;
       }
     }
@@ -219,15 +224,16 @@ template<typename T> T Regexp::Walker<T>::WalkInternal(Regexp* re, T top_arg,
     if (stack_.empty())
       return t;
     s = &stack_.top();
-    if (s->child_args != NULL)
-      s->child_args[s->n] = t;
+    if (s->child_args)
+      s->child_args.get()[s->n] = std::move(t);
     else
-      s->child_arg = t;
+      s->child_arg = std::move(t);
     s->n++;
   }
 }
 
-template<typename T> T Regexp::Walker<T>::Walk(Regexp* re, T top_arg) {
+template<typename T, typename Result>
+Result Regexp::Walker<T, Result>::Walk(Regexp* re, T top_arg) {
   // Without the exponential walking behavior,
   // this budget should be more than enough for any
   // regexp, and yet not enough to get us in trouble
@@ -236,8 +242,9 @@ template<typename T> T Regexp::Walker<T>::Walk(Regexp* re, T top_arg) {
   return WalkInternal(re, top_arg, true);
 }
 
-template<typename T> T Regexp::Walker<T>::WalkExponential(Regexp* re, T top_arg,
-                                                          int max_visits) {
+template<typename T, typename Result>
+Result Regexp::Walker<T, Result>::WalkExponential(Regexp* re, T top_arg,
+                                                  int max_visits) {
   max_visits_ = max_visits;
   return WalkInternal(re, top_arg, false);
 }

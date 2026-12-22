@@ -26,14 +26,11 @@
 
 #include <stdio.h>
 #include <string.h>
-#include <algorithm>
-#include <deque>
-#include <string>
-#include <utility>
-#include <vector>
 
-#include "util/logging.h"
-#include "util/strutil.h"
+#include <algorithm>
+#include <utility>
+
+#include "re2/support.h"
 #include "re2/pod_array.h"
 #include "re2/prog.h"
 #include "re2/regexp.h"
@@ -47,7 +44,6 @@ static const bool ExtraDebug = false;
 class NFA {
  public:
   NFA(Prog* prog);
-  ~NFA();
 
   // Searches for a matching string.
   //   * If anchored is true, only considers matches starting at offset.
@@ -60,9 +56,8 @@ class NFA {
   // Submatch[0] is the entire match.  When there is a choice in
   // which text matches each subexpression, the submatch boundaries
   // are chosen to match what a backtracking implementation would choose.
-  bool Search(const StringPiece& text, const StringPiece& context,
-              bool anchored, bool longest,
-              StringPiece* submatch, int nsubmatch);
+  bool Search(re2::StringView text, re2::StringView context, bool anchored,
+              bool longest, re2::StringView* submatch, int nsubmatch);
 
  private:
   struct Thread {
@@ -70,9 +65,13 @@ class NFA {
       int ref;
       Thread* next;  // when on free list
     };
-    const char** capture;
+    internal::ArrayOwner<const char*> capture;
   };
 
+  // Blocks stay at fixed addresses while the vector of their owners grows.
+  struct ThreadBlock {
+    Thread slots[32];
+  };
   // State for explicit stack in AddToThreadq.
   struct AddState {
     int id;     // Inst to process
@@ -92,7 +91,7 @@ class NFA {
   // Enqueues only the ByteRange instructions that match byte c.
   // context is used (with p) for evaluating empty-width specials.
   // p is the current input position, and t0 is the current thread.
-  void AddToThreadq(Threadq* q, int id0, int c, const StringPiece& context,
+  void AddToThreadq(Threadq* q, int id0, int c, re2::StringView context,
                     const char* p, Thread* t0);
 
   // Run runq on byte c, appending new states to nextq.
@@ -102,11 +101,11 @@ class NFA {
   // p-1 will be used when processing Match instructions.
   // Frees all the threads on runq.
   // If there is a shortcut to the end, returns that shortcut.
-  int Step(Threadq* runq, Threadq* nextq, int c, const StringPiece& context,
+  int Step(Threadq* runq, Threadq* nextq, int c, re2::StringView context,
            const char* p);
 
   // Returns text version of capture information, for debugging.
-  std::string FormatCapture(const char** capture);
+  re2::String FormatCapture(const char** capture);
 
   void CopyCapture(const char** dst, const char** src) {
     memmove(dst, src, ncapture_*sizeof src[0]);
@@ -121,9 +120,10 @@ class NFA {
   const char* etext_;         // end of text (for endmatch_)
   Threadq q0_, q1_;           // pre-allocated for Search.
   PODArray<AddState> stack_;  // pre-allocated for AddToThreadq
-  std::deque<Thread> arena_;  // thread arena
+  re2::Vector<internal::Allocated<ThreadBlock>> arena_;
+  size_t arena_used_ = 0;  // thread arena
   Thread* freelist_;          // thread freelist
-  const char** match_;        // best match so far
+  PODArray<const char*> match_;        // best match so far
   bool matched_;              // any match so far?
 
   NFA(const NFA&) = delete;
@@ -146,14 +146,7 @@ NFA::NFA(Prog* prog) {
                prog_->inst_count(kInstNop) + 1;  // + 1 for start inst
   stack_ = PODArray<AddState>(nstack);
   freelist_ = NULL;
-  match_ = NULL;
   matched_ = false;
-}
-
-NFA::~NFA() {
-  delete[] match_;
-  for (const Thread& t : arena_)
-    delete[] t.capture;
 }
 
 NFA::Thread* NFA::AllocThread() {
@@ -165,25 +158,28 @@ NFA::Thread* NFA::AllocThread() {
     // the caller will immediately overwrite it.
     return t;
   }
-  arena_.emplace_back();
-  t = &arena_.back();
+  if (arena_used_ % 32 == 0) {
+    arena_.push_back(internal::AllocateOwned<ThreadBlock>());
+  }
+  t = &arena_[arena_used_ / 32]->slots[arena_used_ % 32];
+  ++arena_used_;
   t->ref = 1;
-  t->capture = new const char*[ncapture_];
+  t->capture.reset(new const char*[ncapture_]);
   return t;
 }
 
 NFA::Thread* NFA::Incref(Thread* t) {
-  DCHECK(t != NULL);
+  RE2_DCHECK(t != NULL);
   t->ref++;
   return t;
 }
 
 void NFA::Decref(Thread* t) {
-  DCHECK(t != NULL);
+  RE2_DCHECK(t != NULL);
   t->ref--;
   if (t->ref > 0)
     return;
-  DCHECK_EQ(t->ref, 0);
+  RE2_DCHECK_EQ(t->ref, 0);
   t->next = freelist_;
   freelist_ = t;
 }
@@ -192,7 +188,7 @@ void NFA::Decref(Thread* t) {
 // Enqueues only the ByteRange instructions that match byte c.
 // context is used (with p) for evaluating empty-width specials.
 // p is the current input position, and t0 is the current thread.
-void NFA::AddToThreadq(Threadq* q, int id0, int c, const StringPiece& context,
+void NFA::AddToThreadq(Threadq* q, int id0, int c, re2::StringView context,
                        const char* p, Thread* t0) {
   if (id0 == 0)
     return;
@@ -209,7 +205,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, const StringPiece& context,
 
   stk[nstk++] = {id0, NULL};
   while (nstk > 0) {
-    DCHECK_LE(nstk, stack_.size());
+    RE2_DCHECK_LE(nstk, stack_.size());
     AddState a = stk[--nstk];
 
   Loop:
@@ -225,7 +221,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, const StringPiece& context,
       continue;
     if (q->has_index(id)) {
       if (ExtraDebug)
-        fprintf(stderr, "  [%d%s]\n", id, FormatCapture(t0->capture).c_str());
+        re2::internal::FPrintF(stderr, "  [%d%s]\n", id, FormatCapture(t0->capture.get()));
       continue;
     }
 
@@ -239,7 +235,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, const StringPiece& context,
     Prog::Inst* ip = prog_->inst(id);
     switch (ip->opcode()) {
     default:
-      LOG(DFATAL) << "unhandled " << ip->opcode() << " in AddToThreadq";
+      RE2_LOG(DFATAL) << "unhandled " << ip->opcode() << " in AddToThreadq";
       break;
 
     case kInstFail:
@@ -250,7 +246,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, const StringPiece& context,
       t = Incref(t0);
       *tp = t;
 
-      DCHECK(!ip->last());
+      RE2_DCHECK(!ip->last());
       a = {id+1, NULL};
       goto Loop;
 
@@ -273,8 +269,8 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, const StringPiece& context,
 
         // Record capture.
         t = AllocThread();
-        CopyCapture(t->capture, t0->capture);
-        t->capture[j] = p;
+        CopyCapture(t->capture.get(), t0->capture.get());
+        t->capture.get()[j] = p;
         t0 = t;
       }
       a = {ip->out(), NULL};
@@ -288,7 +284,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, const StringPiece& context,
       t = Incref(t0);
       *tp = t;
       if (ExtraDebug)
-        fprintf(stderr, " + %d%s\n", id, FormatCapture(t0->capture).c_str());
+        re2::internal::FPrintF(stderr, " + %d%s\n", id, FormatCapture(t0->capture.get()));
 
       if (ip->hint() == 0)
         break;
@@ -300,7 +296,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, const StringPiece& context,
       t = Incref(t0);
       *tp = t;
       if (ExtraDebug)
-        fprintf(stderr, " ! %d%s\n", id, FormatCapture(t0->capture).c_str());
+        re2::internal::FPrintF(stderr, " ! %d%s\n", id, FormatCapture(t0->capture.get()));
 
     Next:
       if (ip->last())
@@ -328,7 +324,7 @@ void NFA::AddToThreadq(Threadq* q, int id0, int c, const StringPiece& context,
 // p-1 will be used when processing Match instructions.
 // Frees all the threads on runq.
 // If there is a shortcut to the end, returns that shortcut.
-int NFA::Step(Threadq* runq, Threadq* nextq, int c, const StringPiece& context,
+int NFA::Step(Threadq* runq, Threadq* nextq, int c, re2::StringView context,
               const char* p) {
   nextq->clear();
 
@@ -339,7 +335,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, const StringPiece& context,
 
     if (longest_) {
       // Can skip any threads started after our current best match.
-      if (matched_ && match_[0] < t->capture[0]) {
+      if (matched_ && match_[0] < t->capture.get()[0]) {
         Decref(t);
         continue;
       }
@@ -351,7 +347,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, const StringPiece& context,
     switch (ip->opcode()) {
       default:
         // Should only see the values handled below.
-        LOG(DFATAL) << "Unhandled " << ip->opcode() << " in step";
+        RE2_LOG(DFATAL) << "Unhandled " << ip->opcode() << " in step";
         break;
 
       case kInstByteRange:
@@ -363,7 +359,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, const StringPiece& context,
           break;
         // The match is ours if we want it.
         if (ip->greedy(prog_) || longest_) {
-          CopyCapture(match_, t->capture);
+          CopyCapture(match_.data(), t->capture.get());
           matched_ = true;
 
           Decref(t);
@@ -383,7 +379,7 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, const StringPiece& context,
         // by storing p instead of p-1. (What would the latter even mean?!)
         // This complements the special case in NFA::Search().
         if (p == NULL) {
-          CopyCapture(match_, t->capture);
+          CopyCapture(match_.data(), t->capture.get());
           match_[1] = p;
           matched_ = true;
           break;
@@ -396,16 +392,16 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, const StringPiece& context,
           // Leftmost-longest mode: save this match only if
           // it is either farther to the left or at the same
           // point but longer than an existing match.
-          if (!matched_ || t->capture[0] < match_[0] ||
-              (t->capture[0] == match_[0] && p-1 > match_[1])) {
-            CopyCapture(match_, t->capture);
+          if (!matched_ || t->capture.get()[0] < match_[0] ||
+              (t->capture.get()[0] == match_[0] && p-1 > match_[1])) {
+            CopyCapture(match_.data(), t->capture.get());
             match_[1] = p-1;
             matched_ = true;
           }
         } else {
           // Leftmost-biased mode: this match is by definition
           // better than what we've already found (see next line).
-          CopyCapture(match_, t->capture);
+          CopyCapture(match_.data(), t->capture.get());
           match_[1] = p-1;
           matched_ = true;
 
@@ -429,35 +425,34 @@ int NFA::Step(Threadq* runq, Threadq* nextq, int c, const StringPiece& context,
   return 0;
 }
 
-std::string NFA::FormatCapture(const char** capture) {
-  std::string s;
+re2::String NFA::FormatCapture(const char** capture) {
+  re2::String s;
   for (int i = 0; i < ncapture_; i+=2) {
     if (capture[i] == NULL)
       s += "(?,?)";
     else if (capture[i+1] == NULL)
-      s += StringPrintf("(%td,?)",
-                        capture[i] - btext_);
+      s += re2::internal::StrFormat("(%d,?)",
+                           capture[i] - btext_);
     else
-      s += StringPrintf("(%td,%td)",
-                        capture[i] - btext_,
-                        capture[i+1] - btext_);
+      s += re2::internal::StrFormat("(%d,%d)",
+                           capture[i] - btext_,
+                           capture[i+1] - btext_);
   }
   return s;
 }
 
-bool NFA::Search(const StringPiece& text, const StringPiece& const_context,
-            bool anchored, bool longest,
-            StringPiece* submatch, int nsubmatch) {
+bool NFA::Search(re2::StringView text, re2::StringView context,
+                 bool anchored, bool longest, re2::StringView* submatch,
+                 int nsubmatch) {
   if (start_ == 0)
     return false;
 
-  StringPiece context = const_context;
   if (context.data() == NULL)
     context = text;
 
   // Sanity check: make sure that text lies within context.
   if (BeginPtr(text) < BeginPtr(context) || EndPtr(text) > EndPtr(context)) {
-    LOG(DFATAL) << "context does not contain text";
+    RE2_LOG(DFATAL) << "context does not contain text";
     return false;
   }
 
@@ -472,7 +467,7 @@ bool NFA::Search(const StringPiece& text, const StringPiece& const_context,
   }
 
   if (nsubmatch < 0) {
-    LOG(DFATAL) << "Bad args: nsubmatch=" << nsubmatch;
+    RE2_LOG(DFATAL) << "Bad args: nsubmatch=" << nsubmatch;
     return false;
   }
 
@@ -487,8 +482,8 @@ bool NFA::Search(const StringPiece& text, const StringPiece& const_context,
     ncapture_ = 2;
   }
 
-  match_ = new const char*[ncapture_];
-  memset(match_, 0, ncapture_*sizeof match_[0]);
+  match_ = PODArray<const char*>(ncapture_);
+  memset(match_.data(), 0, ncapture_*sizeof match_[0]);
   matched_ = false;
 
   // For debugging prints.
@@ -497,8 +492,8 @@ bool NFA::Search(const StringPiece& text, const StringPiece& const_context,
   etext_ = text.data() + text.size();
 
   if (ExtraDebug)
-    fprintf(stderr, "NFA::Search %s (context: %s) anchored=%d longest=%d\n",
-            std::string(text).c_str(), std::string(context).c_str(), anchored, longest);
+    re2::internal::FPrintF(stderr, "NFA::Search %s (context: %s) anchored=%d longest=%d\n",
+                  text, context, anchored, longest);
 
   // Set up search.
   Threadq* runq = &q0_;
@@ -517,19 +512,19 @@ bool NFA::Search(const StringPiece& text, const StringPiece& const_context,
       else if (p < etext_)
         c = p[0] & 0xFF;
 
-      fprintf(stderr, "%c:", c);
+      re2::internal::FPrintF(stderr, "%c:", c);
       for (Threadq::iterator i = runq->begin(); i != runq->end(); ++i) {
         Thread* t = i->value();
         if (t == NULL)
           continue;
-        fprintf(stderr, " %d%s", i->index(), FormatCapture(t->capture).c_str());
+        re2::internal::FPrintF(stderr, " %d%s", i->index(), FormatCapture(t->capture.get()));
       }
-      fprintf(stderr, "\n");
+      re2::internal::FPrintF(stderr, "\n");
     }
 
     // This is a no-op the first time around the loop because runq is empty.
     int id = Step(runq, nextq, p < etext_ ? p[0] & 0xFF : -1, context, p);
-    DCHECK_EQ(runq->size(), 0);
+    RE2_DCHECK_EQ(runq->size(), 0);
     using std::swap;
     swap(nextq, runq);
     nextq->clear();
@@ -540,7 +535,8 @@ bool NFA::Search(const StringPiece& text, const StringPiece& const_context,
         Prog::Inst* ip = prog_->inst(id);
         switch (ip->opcode()) {
           default:
-            LOG(DFATAL) << "Unexpected opcode in short circuit: " << ip->opcode();
+            RE2_LOG(DFATAL) << "Unexpected opcode in short circuit: "
+                             << ip->opcode();
             break;
 
           case kInstCapture:
@@ -582,8 +578,8 @@ bool NFA::Search(const StringPiece& text, const StringPiece& const_context,
       }
 
       Thread* t = AllocThread();
-      CopyCapture(t->capture, match_);
-      t->capture[0] = p;
+      CopyCapture(t->capture.get(), match_.data());
+      t->capture.get()[0] = p;
       AddToThreadq(runq, start_, p < etext_ ? p[0] & 0xFF : -1, context, p,
                    t);
       Decref(t);
@@ -592,7 +588,7 @@ bool NFA::Search(const StringPiece& text, const StringPiece& const_context,
     // If all the threads have died, stop early.
     if (runq->size() == 0) {
       if (ExtraDebug)
-        fprintf(stderr, "dead\n");
+        re2::internal::FPrintF(stderr, "dead\n");
       break;
     }
 
@@ -601,7 +597,7 @@ bool NFA::Search(const StringPiece& text, const StringPiece& const_context,
     // This complements the special case in NFA::Step().
     if (p == NULL) {
       (void) Step(runq, nextq, -1, context, p);
-      DCHECK_EQ(runq->size(), 0);
+      RE2_DCHECK_EQ(runq->size(), 0);
       using std::swap;
       swap(nextq, runq);
       nextq->clear();
@@ -616,27 +612,26 @@ bool NFA::Search(const StringPiece& text, const StringPiece& const_context,
 
   if (matched_) {
     for (int i = 0; i < nsubmatch; i++)
-      submatch[i] =
-          StringPiece(match_[2 * i],
-                      static_cast<size_t>(match_[2 * i + 1] - match_[2 * i]));
+      submatch[i] = re2::StringView(
+          match_[2 * i],
+          static_cast<size_t>(match_[2 * i + 1] - match_[2 * i]));
     if (ExtraDebug)
-      fprintf(stderr, "match (%td,%td)\n",
-              match_[0] - btext_,
-              match_[1] - btext_);
+      re2::internal::FPrintF(stderr, "match (%d,%d)\n",
+                    match_[0] - btext_,
+                    match_[1] - btext_);
     return true;
   }
   return false;
 }
 
-bool
-Prog::SearchNFA(const StringPiece& text, const StringPiece& context,
-                Anchor anchor, MatchKind kind,
-                StringPiece* match, int nmatch) {
+bool Prog::SearchNFA(re2::StringView text, re2::StringView context,
+                     Anchor anchor, MatchKind kind, re2::StringView* match,
+                     int nmatch) {
   if (ExtraDebug)
     Dump();
 
   NFA nfa(this);
-  StringPiece sp;
+  re2::StringView sp;
   if (kind == kFullMatch) {
     anchor = kAnchored;
     if (nmatch == 0) {
@@ -658,7 +653,7 @@ Prog::SearchNFA(const StringPiece& text, const StringPiece& context,
 // fanout holds the results and is also the work queue for the outer iteration.
 // reachable holds the reached nodes for the inner iteration.
 void Prog::Fanout(SparseArray<int>* fanout) {
-  DCHECK_EQ(fanout->max_size(), size());
+  RE2_DCHECK_EQ(fanout->max_size(), size());
   SparseSet reachable(size());
   fanout->clear();
   fanout->set_new(start(), 0);
@@ -671,7 +666,8 @@ void Prog::Fanout(SparseArray<int>* fanout) {
       Prog::Inst* ip = inst(id);
       switch (ip->opcode()) {
         default:
-          LOG(DFATAL) << "unhandled " << ip->opcode() << " in Prog::Fanout()";
+          RE2_LOG(DFATAL) << "unhandled " << ip->opcode()
+                           << " in Prog::Fanout()";
           break;
 
         case kInstByteRange:
@@ -685,7 +681,7 @@ void Prog::Fanout(SparseArray<int>* fanout) {
           break;
 
         case kInstAltMatch:
-          DCHECK(!ip->last());
+          RE2_DCHECK(!ip->last());
           reachable.insert(id+1);
           break;
 

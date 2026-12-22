@@ -50,10 +50,10 @@
 // supplied pattern exactly.
 //
 // Example: successful match
-//    CHECK(RE2::FullMatch("hello", "h.*o"));
+//    RE2_CHECK(RE2::FullMatch("hello", "h.*o"));
 //
 // Example: unsuccessful match (requires full match):
-//    CHECK(!RE2::FullMatch("hello", "e"));
+//    RE2_CHECK(!RE2::FullMatch("hello", "e"));
 //
 // -----------------------------------------------------------------------
 // UTF-8 AND THE MATCHING INTERFACE:
@@ -62,8 +62,9 @@
 // The RE2::Latin1 option causes them to be interpreted as Latin-1.
 //
 // Example:
-//    CHECK(RE2::FullMatch(utf8_string, RE2(utf8_pattern)));
-//    CHECK(RE2::FullMatch(latin1_string, RE2(latin1_pattern, RE2::Latin1)));
+//    RE2_CHECK(RE2::FullMatch(utf8_string, RE2(utf8_pattern)));
+//    RE2_CHECK(RE2::FullMatch(latin1_string, RE2(latin1_pattern,
+//                                                 RE2::Latin1)));
 //
 // -----------------------------------------------------------------------
 // SUBMATCH EXTRACTION:
@@ -75,30 +76,35 @@
 // have succeeded or one conversion has failed.
 // On conversion failure, the pointees will be in an indeterminate state
 // because the caller has no way of knowing which conversion failed.
-// However, conversion cannot fail for types like string and StringPiece
+// However, conversion cannot fail for types like string and string_view
 // that do not inspect the submatch contents. Hence, in the common case
 // where all of the pointees are of such types, failure is always due to
 // match failure and thus none of the pointees will have been modified.
 //
 // Example: extracts "ruby" into "s" and 1234 into "i"
 //    int i;
-//    std::string s;
-//    CHECK(RE2::FullMatch("ruby:1234", "(\\w+):(\\d+)", &s, &i));
+//    re2::String s;
+//    RE2_CHECK(RE2::FullMatch("ruby:1234", "(\\w+):(\\d+)", &s, &i));
+//
+// Example: extracts "ruby" into "s" and no value into "i"
+//    std::optional<int> i;
+//    re2::String s;
+//    RE2_CHECK(RE2::FullMatch("ruby", "(\\w+)(?::(\\d+))?", &s, &i));
 //
 // Example: fails because string cannot be stored in integer
-//    CHECK(!RE2::FullMatch("ruby", "(.*)", &i));
+//    RE2_CHECK(!RE2::FullMatch("ruby", "(.*)", &i));
 //
 // Example: fails because there aren't enough sub-patterns
-//    CHECK(!RE2::FullMatch("ruby:1234", "\\w+:\\d+", &s));
+//    RE2_CHECK(!RE2::FullMatch("ruby:1234", "\\w+:\\d+", &s));
 //
 // Example: does not try to extract any extra sub-patterns
-//    CHECK(RE2::FullMatch("ruby:1234", "(\\w+):(\\d+)", &s));
+//    RE2_CHECK(RE2::FullMatch("ruby:1234", "(\\w+):(\\d+)", &s));
 //
 // Example: does not try to extract into NULL
-//    CHECK(RE2::FullMatch("ruby:1234", "(\\w+):(\\d+)", NULL, &i));
+//    RE2_CHECK(RE2::FullMatch("ruby:1234", "(\\w+):(\\d+)", NULL, &i));
 //
 // Example: integer overflow causes failure
-//    CHECK(!RE2::FullMatch("ruby:1234567891234", "\\w+:(\\d+)", &i));
+//    RE2_CHECK(!RE2::FullMatch("ruby:1234567891234", "\\w+:(\\d+)", &i));
 //
 // NOTE(rsc): Asking for submatches slows successful matches quite a bit.
 // This may get a little faster in the future, but right now is slower
@@ -112,12 +118,12 @@
 // to match any substring of the text.
 //
 // Example: simple search for a string:
-//      CHECK(RE2::PartialMatch("hello", "ell"));
+//      RE2_CHECK(RE2::PartialMatch("hello", "ell"));
 //
 // Example: find first number in a string
 //      int number;
-//      CHECK(RE2::PartialMatch("x*100 + 20", "(\\d+)", &number));
-//      CHECK_EQ(number, 100);
+//      RE2_CHECK(RE2::PartialMatch("x*100 + 20", "(\\d+)", &number));
+//      RE2_CHECK_EQ(number, 100);
 //
 // -----------------------------------------------------------------------
 // PRE-COMPILED REGULAR EXPRESSIONS
@@ -140,14 +146,14 @@
 //
 // The "Consume" operation may be useful if you want to repeatedly
 // match regular expressions at the front of a string and skip over
-// them as they match.  This requires use of the "StringPiece" type,
+// them as they match.  This requires use of the string_view type,
 // which represents a sub-range of a real string.
 //
 // Example: read lines of the form "var = value" from a string.
-//      std::string contents = ...;     // Fill string somehow
-//      StringPiece input(contents);    // Wrap a StringPiece around it
+//      re2::String contents = ...;         // Fill string somehow
+//      re2::StringView input(contents);  // Wrap a string_view around it
 //
-//      std::string var;
+//      re2::String var;
 //      int value;
 //      while (RE2::Consume(&input, "(\\w+) = (\\d+)\n", &var, &value)) {
 //        ...;
@@ -198,28 +204,67 @@
 //
 // Example:
 //   int a, b, c, d;
-//   CHECK(RE2::FullMatch("100 40 0100 0x40", "(.*) (.*) (.*) (.*)",
+//   RE2_CHECK(RE2::FullMatch("100 40 0100 0x40", "(.*) (.*) (.*) (.*)",
 //         RE2::Octal(&a), RE2::Hex(&b), RE2::CRadix(&c), RE2::CRadix(&d));
 // will leave 64 in a, b, c, and d.
 
 #include <stddef.h>
 #include <stdint.h>
+
 #include <algorithm>
-#include <map>
-#include <mutex>
-#include <string>
+#include <optional>
 #include <type_traits>
-#include <vector>
+
+#include "re2/support.h"
+#include "re2/stringpiece.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
 
-#include "re2/stringpiece.h"
-
 namespace re2 {
 class Prog;
 class Regexp;
+namespace internal {
+// Owns one intrusive Regexp reference. Retain acquires a reference from a
+// live object, and Adopt takes a reference already owned by the caller.
+// Moving transfers ownership without changing the count. Retain and destruction
+// follow the same synchronization requirements as Regexp::Incref and Decref.
+class RegexpRef {
+ public:
+  RegexpRef() noexcept = default;
+  RegexpRef(RegexpRef&&) noexcept = default;
+  RegexpRef& operator=(RegexpRef&&) noexcept = default;
+  RegexpRef(const RegexpRef&) = delete;
+  RegexpRef& operator=(const RegexpRef&) = delete;
+
+  [[nodiscard]] static RegexpRef Adopt(Regexp* re) noexcept {
+    return RegexpRef(re);
+  }
+  [[nodiscard]] static RegexpRef Retain(Regexp* re) noexcept {
+    return RegexpRef(AddRef(re));
+  }
+
+  explicit operator bool() const noexcept { return static_cast<bool>(ref_); }
+  Regexp* get() const & noexcept { return ref_.get(); }
+  Regexp* get() const && = delete;
+  Regexp* operator->() const & noexcept { return ref_.get(); }
+  Regexp* operator->() const && = delete;
+  [[nodiscard]] Regexp* release() noexcept { return ref_.release(); }
+  void reset() noexcept { ref_.reset(); }
+
+ private:
+  struct Drop {
+    void operator()(Regexp* re) const noexcept;
+  };
+
+  explicit RegexpRef(Regexp* re) noexcept : ref_(re) {}
+  static Regexp* AddRef(Regexp* re) noexcept;
+  UniquePtr<Regexp, Drop> ref_;
+};
+
+static_assert(sizeof(RegexpRef) == sizeof(Regexp*));
+}  // namespace internal
 }  // namespace re2
 
 namespace re2 {
@@ -271,13 +316,13 @@ class RE2 {
     Quiet // do not log about regexp parse errors
   };
 
-  // Need to have the const char* and const std::string& forms for implicit
+  // Need to have the const char* and const re2::String& forms for implicit
   // conversions when passing string literals to FullMatch and PartialMatch.
-  // Otherwise the StringPiece form would be sufficient.
+  // Otherwise the re2::StringView form would be sufficient.
   RE2(const char* pattern);
-  RE2(const std::string& pattern);
-  RE2(const StringPiece& pattern);
-  RE2(const StringPiece& pattern, const Options& options);
+  RE2(const re2::String& pattern);
+  RE2(re2::StringView pattern);
+  RE2(re2::StringView pattern, const Options& options);
   ~RE2();
 
   // Not copyable.
@@ -300,11 +345,11 @@ class RE2 {
   // The string specification for this RE2.  E.g.
   //   RE2 re("ab*c?d+");
   //   re.pattern();    // "ab*c?d+"
-  const std::string& pattern() const { return *pattern_; }
+  const re2::String& pattern() const { return *pattern_; }
 
   // If RE2 could not be created properly, returns an error string.
   // Else returns the empty string.
-  const std::string& error() const { return *error_; }
+  const re2::String& error() const;
 
   // If RE2 could not be created properly, returns an error code.
   // Else returns RE2::NoError (== 0).
@@ -312,7 +357,7 @@ class RE2 {
 
   // If RE2 could not be created properly, returns the offending
   // portion of the regexp.
-  const std::string& error_arg() const { return *error_arg_; }
+  const re2::String& error_arg() const;
 
   // Returns the program size, a very approximate measure of a regexp's "cost".
   // Larger numbers are more expensive than smaller numbers.
@@ -322,13 +367,13 @@ class RE2 {
   // If histogram is not null, outputs the program fanout
   // as a histogram bucketed by powers of 2.
   // Returns the number of the largest non-empty bucket.
-  int ProgramFanout(std::vector<int>* histogram) const;
-  int ReverseProgramFanout(std::vector<int>* histogram) const;
+  int ProgramFanout(re2::Vector<int>* histogram) const;
+  int ReverseProgramFanout(re2::Vector<int>* histogram) const;
 
   // Returns the underlying Regexp; not for general use.
   // Returns entire_regexp_ so that callers don't need
   // to know about prefix_ and prefix_foldcase_.
-  re2::Regexp* Regexp() const { return entire_regexp_; }
+  re2::Regexp* Regexp() const { return entire_regexp_.get(); }
 
   /***** The array-based matching interface ******/
 
@@ -336,13 +381,13 @@ class RE2 {
   // the functions whose names are the prefix before the 'N'. It is sometimes
   // useful to invoke them directly, but the syntax is awkward, so the 'N'-less
   // versions should be preferred.
-  static bool FullMatchN(const StringPiece& text, const RE2& re,
+  static bool FullMatchN(re2::StringView text, const RE2& re,
                          const Arg* const args[], int n);
-  static bool PartialMatchN(const StringPiece& text, const RE2& re,
+  static bool PartialMatchN(re2::StringView text, const RE2& re,
                             const Arg* const args[], int n);
-  static bool ConsumeN(StringPiece* input, const RE2& re,
+  static bool ConsumeN(re2::StringView* input, const RE2& re,
                        const Arg* const args[], int n);
-  static bool FindAndConsumeN(StringPiece* input, const RE2& re,
+  static bool FindAndConsumeN(re2::StringView* input, const RE2& re,
                               const Arg* const args[], int n);
 
  private:
@@ -369,15 +414,16 @@ class RE2 {
   // Matches "text" against "re".  If pointer arguments are
   // supplied, copies matched sub-patterns into them.
   //
-  // You can pass in a "const char*" or a "std::string" for "text".
-  // You can pass in a "const char*" or a "std::string" or a "RE2" for "re".
+  // You can pass in a "const char*" or a "re2::String" for "text".
+  // You can pass in a "const char*" or a "re2::String" or a "RE2" for "re".
   //
   // The provided pointer arguments can be pointers to any scalar numeric
   // type, or one of:
-  //    std::string     (matched piece is copied to string)
-  //    StringPiece     (StringPiece is mutated to point to matched piece)
-  //    T               (where "bool T::ParseFrom(const char*, size_t)" exists)
-  //    (void*)NULL     (the corresponding matched sub-pattern is not copied)
+  //    re2::String        (matched piece is copied to string)
+  //    re2::StringView  (string_view is mutated to point to matched piece)
+  //    std::optional<T>  (T is a supported numeric or string type as above)
+  //    T                  ("bool T::ParseFrom(const char*, size_t)" must exist)
+  //    (void*)NULL        (the corresponding matched sub-pattern is not copied)
   //
   // Returns true iff all of the following conditions are satisfied:
   //   a. "text" matches "re" fully - from the beginning to the end of "text".
@@ -389,13 +435,16 @@ class RE2 {
   //      ignored.
   //
   // CAVEAT: An optional sub-pattern that does not exist in the
-  // matched string is assigned the empty string.  Therefore, the
-  // following will return false (because the empty string is not a
-  // valid number):
+  // matched string is assigned the null string.  Therefore, the
+  // following returns false because the null string - absence of
+  // a string (not even the empty string) - is not a valid number:
+  //
   //    int number;
   //    RE2::FullMatch("abc", "[a-z]+(\\d+)?", &number);
+  //
+  // Use std::optional<int> instead to handle this case correctly.
   template <typename... A>
-  static bool FullMatch(const StringPiece& text, const RE2& re, A&&... a) {
+  static bool FullMatch(re2::StringView text, const RE2& re, A&&... a) {
     return Apply(FullMatchN, text, re, Arg(std::forward<A>(a))...);
   }
 
@@ -411,7 +460,7 @@ class RE2 {
   //      number of sub-patterns, the "i"th captured sub-pattern is
   //      ignored.
   template <typename... A>
-  static bool PartialMatch(const StringPiece& text, const RE2& re, A&&... a) {
+  static bool PartialMatch(re2::StringView text, const RE2& re, A&&... a) {
     return Apply(PartialMatchN, text, re, Arg(std::forward<A>(a))...);
   }
 
@@ -429,7 +478,7 @@ class RE2 {
   //      number of sub-patterns, the "i"th captured sub-pattern is
   //      ignored.
   template <typename... A>
-  static bool Consume(StringPiece* input, const RE2& re, A&&... a) {
+  static bool Consume(re2::StringView* input, const RE2& re, A&&... a) {
     return Apply(ConsumeN, input, re, Arg(std::forward<A>(a))...);
   }
 
@@ -447,7 +496,7 @@ class RE2 {
   //      number of sub-patterns, the "i"th captured sub-pattern is
   //      ignored.
   template <typename... A>
-  static bool FindAndConsume(StringPiece* input, const RE2& re, A&&... a) {
+  static bool FindAndConsume(re2::StringView* input, const RE2& re, A&&... a) {
     return Apply(FindAndConsumeN, input, re, Arg(std::forward<A>(a))...);
   }
 
@@ -457,22 +506,22 @@ class RE2 {
   // from the pattern.  \0 in "rewrite" refers to the entire matching
   // text.  E.g.,
   //
-  //   std::string s = "yabba dabba doo";
-  //   CHECK(RE2::Replace(&s, "b+", "d"));
+  //   re2::String s = "yabba dabba doo";
+  //   RE2_CHECK(RE2::Replace(&s, "b+", "d"));
   //
   // will leave "s" containing "yada dabba doo"
   //
   // Returns true if the pattern matches and a replacement occurs,
   // false otherwise.
-  static bool Replace(std::string* str,
+  static bool Replace(re2::String* str,
                       const RE2& re,
-                      const StringPiece& rewrite);
+                      re2::StringView rewrite);
 
   // Like Replace(), except replaces successive non-overlapping occurrences
   // of the pattern in the string with the rewrite. E.g.
   //
-  //   std::string s = "yabba dabba doo";
-  //   CHECK(RE2::GlobalReplace(&s, "b+", "d"));
+  //   re2::String s = "yabba dabba doo";
+  //   RE2_CHECK(RE2::GlobalReplace(&s, "b+", "d"));
   //
   // will leave "s" containing "yada dada doo"
   // Replacements are not subject to re-matching.
@@ -481,9 +530,9 @@ class RE2 {
   // replacing "ana" within "banana" makes only one replacement, not two.
   //
   // Returns the number of replacements made.
-  static int GlobalReplace(std::string* str,
+  static int GlobalReplace(re2::String* str,
                            const RE2& re,
-                           const StringPiece& rewrite);
+                           re2::StringView rewrite);
 
   // Like Replace, except that if the pattern matches, "rewrite"
   // is copied into "out" with substitutions.  The non-matching
@@ -493,10 +542,10 @@ class RE2 {
   // successfully;  if no match occurs, the string is left unaffected.
   //
   // REQUIRES: "text" must not alias any part of "*out".
-  static bool Extract(const StringPiece& text,
+  static bool Extract(re2::StringView text,
                       const RE2& re,
-                      const StringPiece& rewrite,
-                      std::string* out);
+                      re2::StringView rewrite,
+                      re2::String* out);
 
   // Escapes all potentially meaningful regexp characters in
   // 'unquoted'.  The returned string, used as a regular expression,
@@ -504,7 +553,7 @@ class RE2 {
   //           1.5-2.0?
   // may become:
   //           1\.5\-2\.0\?
-  static std::string QuoteMeta(const StringPiece& unquoted);
+  static re2::String QuoteMeta(re2::StringView unquoted);
 
   // Computes range for any strings matching regexp. The min and max can in
   // some cases be arbitrarily precise, so the caller gets to specify the
@@ -520,7 +569,7 @@ class RE2 {
   // do not compile down to infinite repetitions.
   //
   // Returns true on success, false on error.
-  bool PossibleMatchRange(std::string* min, std::string* max,
+  bool PossibleMatchRange(re2::String* min, re2::String* max,
                           int maxlen) const;
 
   // Generic matching interface
@@ -532,7 +581,7 @@ class RE2 {
     ANCHOR_BOTH         // Anchor at start and end
   };
 
-  // Return the number of capturing subpatterns, or -1 if the
+  // Return the number of capturing sub-patterns, or -1 if the
   // regexp wasn't valid on construction.  The overall match ($0)
   // does not count: if the regexp is "(a)(b)", returns 2.
   int NumberOfCapturingGroups() const { return num_captures_; }
@@ -541,12 +590,12 @@ class RE2 {
   // The map records the index of the leftmost group
   // with the given name.
   // Only valid until the re is deleted.
-  const std::map<std::string, int>& NamedCapturingGroups() const;
+  const re2::Map<re2::String, int>& NamedCapturingGroups() const;
 
   // Return a map from capturing indices to names.
   // The map has no entries for unnamed groups.
   // Only valid until the re is deleted.
-  const std::map<int, std::string>& CapturingGroupNames() const;
+  const re2::Map<int, re2::String>& CapturingGroupNames() const;
 
   // General matching routine.
   // Match against text starting at offset startpos
@@ -565,15 +614,15 @@ class RE2 {
   // Doesn't make sense to use nsubmatch > 1 + NumberOfCapturingGroups(),
   // but will be handled correctly.
   //
-  // Passing text == StringPiece(NULL, 0) will be handled like any other
+  // Passing text == re2::StringView() will be handled like any other
   // empty string, but note that on return, it will not be possible to tell
   // whether submatch i matched the empty string or did not match:
   // either way, submatch[i].data() == NULL.
-  bool Match(const StringPiece& text,
+  bool Match(re2::StringView text,
              size_t startpos,
              size_t endpos,
              Anchor re_anchor,
-             StringPiece* submatch,
+             re2::StringView* submatch,
              int nsubmatch) const;
 
   // Check that the given rewrite string is suitable for use with this
@@ -584,21 +633,21 @@ class RE2 {
   //     '\' followed by anything other than a digit or '\'.
   // A true return value guarantees that Replace() and Extract() won't
   // fail because of a bad rewrite string.
-  bool CheckRewriteString(const StringPiece& rewrite,
-                          std::string* error) const;
+  bool CheckRewriteString(re2::StringView rewrite,
+                          re2::String* error) const;
 
   // Returns the maximum submatch needed for the rewrite to be done by
   // Replace(). E.g. if rewrite == "foo \\2,\\1", returns 2.
-  static int MaxSubmatch(const StringPiece& rewrite);
+  static int MaxSubmatch(re2::StringView rewrite);
 
-  // Append the "rewrite" string, with backslash subsitutions from "vec",
+  // Append the "rewrite" string, with backslash substitutions from "vec",
   // to string "out".
   // Returns true on success.  This method can fail because of a malformed
   // rewrite string.  CheckRewriteString guarantees that the rewrite will
   // be sucessful.
-  bool Rewrite(std::string* out,
-               const StringPiece& rewrite,
-               const StringPiece* vec,
+  bool Rewrite(re2::String* out,
+               re2::StringView rewrite,
+               const re2::StringView* vec,
                int veclen) const;
 
   // Constructor options
@@ -752,10 +801,14 @@ class RE2 {
   template <typename T>
   static Arg Octal(T* ptr);
 
- private:
-  void Init(const StringPiece& pattern, const Options& options);
+  // Controls the maximum count permitted by GlobalReplace(); -1 is unlimited.
+  // FOR FUZZING ONLY.
+  static void FUZZING_ONLY_set_maximum_global_replace_count(int i);
 
-  bool DoMatch(const StringPiece& text,
+ private:
+  void Init(re2::StringView pattern, const Options& options);
+
+  bool DoMatch(re2::StringView text,
                Anchor re_anchor,
                size_t* consumed,
                const Arg* const args[],
@@ -764,12 +817,12 @@ class RE2 {
   re2::Prog* ReverseProg() const;
 
   // First cache line is relatively cold fields.
-  const std::string* pattern_;    // string regular expression
+  internal::UniquePtr<const re2::String> pattern_;
   Options options_;               // option flags
-  re2::Regexp* entire_regexp_;    // parsed regular expression
-  re2::Regexp* suffix_regexp_;    // parsed regular expression, prefix_ removed
-  const std::string* error_;      // error indicator (or points to empty string)
-  const std::string* error_arg_;  // fragment of regexp showing error (or ditto)
+  internal::RegexpRef entire_regexp_;
+  internal::RegexpRef suffix_regexp_;
+  internal::UniquePtr<const re2::String> error_;
+  internal::UniquePtr<const re2::String> error_arg_;
 
   // Second cache line is relatively hot fields.
   // These are ordered oddly to pack everything.
@@ -778,19 +831,20 @@ class RE2 {
   bool longest_match_ : 1;        // cached copy of options_.longest_match()
   bool is_one_pass_ : 1;          // can use prog_->SearchOnePass?
   bool prefix_foldcase_ : 1;      // prefix_ is ASCII case-insensitive
-  std::string prefix_;            // required prefix (before suffix_regexp_)
-  re2::Prog* prog_;               // compiled program for regexp
+  re2::StringView prefix_view_;    // cached view avoids decoding smallstring in Match
+  re2::String prefix_;            // required prefix (before suffix_regexp_)
+  internal::UniquePtr<re2::Prog> prog_;
 
   // Reverse Prog for DFA execution only
-  mutable re2::Prog* rprog_;
+  mutable internal::UniquePtr<re2::Prog> rprog_;
   // Map from capture names to indices
-  mutable const std::map<std::string, int>* named_groups_;
+  mutable internal::UniquePtr<const re2::Map<re2::String, int>> named_groups_;
   // Map from capture indices to names
-  mutable const std::map<int, std::string>* group_names_;
+  mutable internal::UniquePtr<const re2::Map<int, re2::String>> group_names_;
 
-  mutable std::once_flag rprog_once_;
-  mutable std::once_flag named_groups_once_;
-  mutable std::once_flag group_names_once_;
+  mutable re2::internal::once_flag rprog_once_;
+  mutable re2::internal::once_flag named_groups_once_;
+  mutable re2::internal::once_flag group_names_once_;
 };
 
 /***** Implementation details *****/
@@ -800,8 +854,8 @@ namespace re2_internal {
 // Types for which the 3-ary Parse() function template has specializations.
 template <typename T> struct Parse3ary : public std::false_type {};
 template <> struct Parse3ary<void> : public std::true_type {};
-template <> struct Parse3ary<std::string> : public std::true_type {};
-template <> struct Parse3ary<StringPiece> : public std::true_type {};
+template <> struct Parse3ary<re2::String> : public std::true_type {};
+template <> struct Parse3ary<re2::StringView> : public std::true_type {};
 template <> struct Parse3ary<char> : public std::true_type {};
 template <> struct Parse3ary<signed char> : public std::true_type {};
 template <> struct Parse3ary<unsigned char> : public std::true_type {};
@@ -825,6 +879,42 @@ template <> struct Parse4ary<unsigned long long> : public std::true_type {};
 template <typename T>
 bool Parse(const char* str, size_t n, T* dest, int radix);
 
+// Support std::optional<T> for all T with a stock parser.
+template <typename T> struct Parse3ary<std::optional<T>> : public Parse3ary<T> {};
+template <typename T> struct Parse4ary<std::optional<T>> : public Parse4ary<T> {};
+
+template <typename T>
+bool Parse(const char* str, size_t n, std::optional<T>* dest) {
+  if (str == NULL) {
+    if (dest != NULL)
+      dest->reset();
+    return true;
+  }
+  T tmp;
+  if (Parse(str, n, &tmp)) {
+    if (dest != NULL)
+      dest->emplace(std::move(tmp));
+    return true;
+  }
+  return false;
+}
+
+template <typename T>
+bool Parse(const char* str, size_t n, std::optional<T>* dest, int radix) {
+  if (str == NULL) {
+    if (dest != NULL)
+      dest->reset();
+    return true;
+  }
+  T tmp;
+  if (Parse(str, n, &tmp, radix)) {
+    if (dest != NULL)
+      dest->emplace(std::move(tmp));
+    return true;
+  }
+  return false;
+}
+
 }  // namespace re2_internal
 
 class RE2::Arg {
@@ -839,14 +929,12 @@ class RE2::Arg {
       re2_internal::Parse4ary<T>::value,
       int>::type;
 
-#if !defined(_MSC_VER)
   template <typename T>
   using CanParseFrom = typename std::enable_if<
       std::is_member_function_pointer<
           decltype(static_cast<bool (T::*)(const char*, size_t)>(
               &T::ParseFrom))>::value,
       int>::type;
-#endif
 
  public:
   Arg() : Arg(nullptr) {}
@@ -858,10 +946,8 @@ class RE2::Arg {
   template <typename T, CanParse4ary<T> = 0>
   Arg(T* ptr) : arg_(ptr), parser_(DoParse4ary<T>) {}
 
-#if !defined(_MSC_VER)
   template <typename T, CanParseFrom<T> = 0>
   Arg(T* ptr) : arg_(ptr), parser_(DoParseFrom<T>) {}
-#endif
 
   typedef bool (*Parser)(const char* str, size_t n, void* dest);
 
@@ -887,13 +973,11 @@ class RE2::Arg {
     return re2_internal::Parse(str, n, reinterpret_cast<T*>(dest), 10);
   }
 
-#if !defined(_MSC_VER)
   template <typename T>
   static bool DoParseFrom(const char* str, size_t n, void* dest) {
     if (dest == NULL) return true;
     return reinterpret_cast<T*>(dest)->ParseFrom(str, n);
   }
-#endif
 
   void*         arg_;
   Parser        parser_;
@@ -921,7 +1005,7 @@ inline RE2::Arg RE2::Octal(T* ptr) {
 }
 
 // Silence warnings about missing initializers for members of LazyRE2.
-#if !defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 6
+#if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 #endif
 
@@ -951,7 +1035,7 @@ class LazyRE2 {
 
   // Named accessor/initializer:
   RE2* get() const {
-    std::call_once(once_, &LazyRE2::Init, this);
+    re2::internal::call_once(once_, &LazyRE2::Init, this);
     return ptr_;
   }
 
@@ -961,12 +1045,10 @@ class LazyRE2 {
   NoArg barrier_against_excess_initializers_;
 
   mutable RE2* ptr_;
-  mutable std::once_flag once_;
+  mutable re2::internal::once_flag once_;
 
  private:
-  static void Init(const LazyRE2* lazy_re2) {
-    lazy_re2->ptr_ = new RE2(lazy_re2->pattern_, lazy_re2->options_);
-  }
+  static void Init(const LazyRE2* lazy_re2);
 
   void operator=(const LazyRE2&);  // disallowed
 };

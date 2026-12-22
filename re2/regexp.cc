@@ -10,19 +10,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include <algorithm>
-#include <map>
-#include <mutex>
-#include <string>
-#include <vector>
 
-#include "util/util.h"
-#include "util/logging.h"
-#include "util/mutex.h"
-#include "util/utf.h"
+#include <algorithm>
+
+#include "re2/support.h"
 #include "re2/pod_array.h"
-#include "re2/stringpiece.h"
+#include "re2/re2.h"
 #include "re2/walker-inl.h"
+#include "util/utf.h"
 
 namespace re2 {
 
@@ -45,7 +40,7 @@ Regexp::Regexp(RegexpOp op, ParseFlags parse_flags)
 // required Decref() to have handled them for us.
 Regexp::~Regexp() {
   if (nsub_ > 0)
-    LOG(DFATAL) << "Regexp not destroyed.";
+    RE2_LOG(DFATAL) << "Regexp not destroyed.";
 
   switch (op_) {
     default:
@@ -74,35 +69,45 @@ bool Regexp::QuickDestroy() {
   return false;
 }
 
-// Lazily allocated.
-static Mutex* ref_mutex;
-static std::map<Regexp*, int>* ref_map;
+// Similar to EmptyStorage in re2.cc.
+struct RefStorage {
+  re2::internal::Mutex ref_mutex;
+  re2::internal::flat_hash_map<Regexp*, int> ref_map;
+};
+alignas(RefStorage) static char ref_storage[sizeof(RefStorage)];
+
+static inline re2::internal::Mutex& ref_mutex() {
+  return reinterpret_cast<RefStorage*>(ref_storage)->ref_mutex;
+}
+
+static inline re2::internal::flat_hash_map<Regexp*, int>* ref_map() {
+  return &reinterpret_cast<RefStorage*>(ref_storage)->ref_map;
+}
 
 int Regexp::Ref() {
   if (ref_ < kMaxRef)
     return ref_;
 
-  MutexLock l(ref_mutex);
-  return (*ref_map)[this];
+  re2::internal::MutexLock l(ref_mutex());
+  return (*ref_map())[this];
 }
 
 // Increments reference count, returns object as convenience.
 Regexp* Regexp::Incref() {
   if (ref_ >= kMaxRef-1) {
-    static std::once_flag ref_once;
-    std::call_once(ref_once, []() {
-      ref_mutex = new Mutex;
-      ref_map = new std::map<Regexp*, int>;
+    static re2::internal::once_flag ref_once;
+    re2::internal::call_once(ref_once, []() {
+      (void) new (ref_storage) RefStorage;
     });
 
     // Store ref count in overflow map.
-    MutexLock l(ref_mutex);
+    re2::internal::MutexLock l(ref_mutex());
     if (ref_ == kMaxRef) {
       // already overflowed
-      (*ref_map)[this]++;
+      (*ref_map())[this]++;
     } else {
       // overflowing now
-      (*ref_map)[this] = kMaxRef;
+      (*ref_map())[this] = kMaxRef;
       ref_ = kMaxRef;
     }
     return this;
@@ -116,19 +121,27 @@ Regexp* Regexp::Incref() {
 void Regexp::Decref() {
   if (ref_ == kMaxRef) {
     // Ref count is stored in overflow map.
-    MutexLock l(ref_mutex);
-    int r = (*ref_map)[this] - 1;
+    re2::internal::MutexLock l(ref_mutex());
+    int r = (*ref_map())[this] - 1;
     if (r < kMaxRef) {
       ref_ = static_cast<uint16_t>(r);
-      ref_map->erase(this);
+      ref_map()->erase(this);
     } else {
-      (*ref_map)[this] = r;
+      (*ref_map())[this] = r;
     }
     return;
   }
   ref_--;
   if (ref_ == 0)
     Destroy();
+}
+
+Regexp* internal::RegexpRef::AddRef(Regexp* re) noexcept {
+  return re ? re->Incref() : nullptr;
+}
+
+void internal::RegexpRef::Drop::operator()(Regexp* re) const noexcept {
+  re->Decref();
 }
 
 // Deletes this object; ref count has count reached 0.
@@ -144,7 +157,7 @@ void Regexp::Destroy() {
     Regexp* re = stack;
     stack = re->down_;
     if (re->ref_ != 0)
-      LOG(DFATAL) << "Bad reference count " << re->ref_;
+      RE2_LOG(DFATAL) << "Bad reference count " << re->ref_;
     if (re->nsub_ > 0) {
       Regexp** subs = re->sub();
       for (int i = 0; i < re->nsub_; i++) {
@@ -169,7 +182,7 @@ void Regexp::Destroy() {
 }
 
 void Regexp::AddRuneToString(Rune r) {
-  DCHECK(op_ == kRegexpLiteralString);
+  RE2_DCHECK(op_ == kRegexpLiteralString);
   if (nrunes_ == 0) {
     // start with 8
     runes_ = new Rune[8];
@@ -191,10 +204,11 @@ Regexp* Regexp::HaveMatch(int match_id, ParseFlags flags) {
   return re;
 }
 
-Regexp* Regexp::StarPlusOrQuest(RegexpOp op, Regexp* sub, ParseFlags flags) {
+Regexp* Regexp::StarPlusOrQuest(RegexpOp op, Regexp* arg, ParseFlags flags) {
+  auto sub = internal::RegexpRef::Adopt(arg);
   // Squash **, ++ and ??.
   if (op == sub->op() && flags == sub->parse_flags())
-    return sub;
+    return sub.release();
 
   // Squash *+, *?, +*, +?, ?* and ?+. They all squash to *, so because
   // op is Star/Plus/Quest, we just have to check that sub->op() is too.
@@ -204,19 +218,18 @@ Regexp* Regexp::StarPlusOrQuest(RegexpOp op, Regexp* sub, ParseFlags flags) {
       flags == sub->parse_flags()) {
     // If sub is Star, no need to rewrite it.
     if (sub->op() == kRegexpStar)
-      return sub;
+      return sub.release();
 
     // Rewrite sub to Star.
     Regexp* re = new Regexp(kRegexpStar, flags);
     re->AllocSub(1);
-    re->sub()[0] = sub->sub()[0]->Incref();
-    sub->Decref();  // We didn't consume the reference after all.
+    re->sub()[0] = internal::RegexpRef::Retain(sub->sub()[0]).release();
     return re;
   }
 
   Regexp* re = new Regexp(op, flags);
   re->AllocSub(1);
-  re->sub()[0] = sub;
+  re->sub()[0] = sub.release();
   return re;
 }
 
@@ -390,7 +403,13 @@ static bool TopEqual(Regexp* a, Regexp* b) {
              a->max() == b->max();
 
     case kRegexpCapture:
-      return a->cap() == b->cap() && a->name() == b->name();
+      if (a->name() == NULL || b->name() == NULL) {
+        // One pointer is null, so the other pointer should also be null.
+        return a->cap() == b->cap() && a->name() == b->name();
+      } else {
+        // Neither pointer is null, so compare the pointees for equality.
+        return a->cap() == b->cap() && *a->name() == *b->name();
+      }
 
     case kRegexpHaveMatch:
       return a->match_id() == b->match_id();
@@ -405,7 +424,7 @@ static bool TopEqual(Regexp* a, Regexp* b) {
     }
   }
 
-  LOG(DFATAL) << "Unexpected op in Regexp::Equal: " << a->op();
+  RE2_LOG(DFATAL) << "Unexpected op in Regexp::Equal: " << a->op();
   return 0;
 }
 
@@ -436,7 +455,7 @@ bool Regexp::Equal(Regexp* a, Regexp* b) {
   // The stack (vector) has pairs of regexps waiting to
   // be compared.  The regexps are only equal if
   // all the pairs end up being equal.
-  std::vector<Regexp*> stk;
+  re2::Vector<Regexp*> stk;
 
   for (;;) {
     // Invariant: TopEqual(a, b) == true.
@@ -480,7 +499,7 @@ bool Regexp::Equal(Regexp* a, Regexp* b) {
     if (n == 0)
       break;
 
-    DCHECK_GE(n, 2);
+    RE2_DCHECK_GE(n, size_t{2});
     a = stk[n-2];
     b = stk[n-1];
     stk.resize(n-2);
@@ -508,16 +527,16 @@ static const char *kErrorStrings[] = {
   "invalid named capture group",
 };
 
-std::string RegexpStatus::CodeText(enum RegexpStatusCode code) {
-  if (code < 0 || code >= arraysize(kErrorStrings))
+re2::String RegexpStatus::CodeText(enum RegexpStatusCode code) {
+  if (code < 0 || code >= RE2_ARRAYSIZE(kErrorStrings))
     code = kRegexpInternalError;
   return kErrorStrings[code];
 }
 
-std::string RegexpStatus::Text() const {
+re2::String RegexpStatus::Text() const {
   if (error_arg_.empty())
     return CodeText(code_);
-  std::string s;
+  re2::String s;
   s.append(CodeText(code_));
   s.append(": ");
   s.append(error_arg_.data(), error_arg_.size());
@@ -546,7 +565,7 @@ class NumCapturesWalker : public Regexp::Walker<Ignored> {
   virtual Ignored ShortVisit(Regexp* re, Ignored ignored) {
     // Should never be called: we use Walk(), not WalkExponential().
 #ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-    LOG(DFATAL) << "NumCapturesWalker::ShortVisit called";
+    RE2_LOG(DFATAL) << "NumCapturesWalker::ShortVisit called";
 #endif
     return ignored;
   }
@@ -567,20 +586,17 @@ int Regexp::NumCaptures() {
 // Walker class to build map of named capture groups and their indices.
 class NamedCapturesWalker : public Regexp::Walker<Ignored> {
  public:
-  NamedCapturesWalker() : map_(NULL) {}
-  ~NamedCapturesWalker() { delete map_; }
+  NamedCapturesWalker() = default;
 
-  std::map<std::string, int>* TakeMap() {
-    std::map<std::string, int>* m = map_;
-    map_ = NULL;
-    return m;
+  re2::Map<re2::String, int>* TakeMap() {
+    return map_.release();
   }
 
   virtual Ignored PreVisit(Regexp* re, Ignored ignored, bool* stop) {
     if (re->op() == kRegexpCapture && re->name() != NULL) {
       // Allocate map once we find a name.
-      if (map_ == NULL)
-        map_ = new std::map<std::string, int>;
+      if (!map_)
+        map_.reset(new re2::Map<re2::String, int>);
 
       // Record first occurrence of each name.
       // (The rule is that if you have the same name
@@ -593,19 +609,19 @@ class NamedCapturesWalker : public Regexp::Walker<Ignored> {
   virtual Ignored ShortVisit(Regexp* re, Ignored ignored) {
     // Should never be called: we use Walk(), not WalkExponential().
 #ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-    LOG(DFATAL) << "NamedCapturesWalker::ShortVisit called";
+    RE2_LOG(DFATAL) << "NamedCapturesWalker::ShortVisit called";
 #endif
     return ignored;
   }
 
  private:
-  std::map<std::string, int>* map_;
+  internal::UniquePtr<re2::Map<re2::String, int>> map_;
 
   NamedCapturesWalker(const NamedCapturesWalker&) = delete;
   NamedCapturesWalker& operator=(const NamedCapturesWalker&) = delete;
 };
 
-std::map<std::string, int>* Regexp::NamedCaptures() {
+re2::Map<re2::String, int>* Regexp::NamedCaptures() {
   NamedCapturesWalker w;
   w.Walk(this, 0);
   return w.TakeMap();
@@ -614,20 +630,17 @@ std::map<std::string, int>* Regexp::NamedCaptures() {
 // Walker class to build map from capture group indices to their names.
 class CaptureNamesWalker : public Regexp::Walker<Ignored> {
  public:
-  CaptureNamesWalker() : map_(NULL) {}
-  ~CaptureNamesWalker() { delete map_; }
+  CaptureNamesWalker() = default;
 
-  std::map<int, std::string>* TakeMap() {
-    std::map<int, std::string>* m = map_;
-    map_ = NULL;
-    return m;
+  re2::Map<int, re2::String>* TakeMap() {
+    return map_.release();
   }
 
   virtual Ignored PreVisit(Regexp* re, Ignored ignored, bool* stop) {
     if (re->op() == kRegexpCapture && re->name() != NULL) {
       // Allocate map once we find a name.
-      if (map_ == NULL)
-        map_ = new std::map<int, std::string>;
+      if (!map_)
+        map_.reset(new re2::Map<int, re2::String>);
 
       (*map_)[re->cap()] = *re->name();
     }
@@ -637,26 +650,26 @@ class CaptureNamesWalker : public Regexp::Walker<Ignored> {
   virtual Ignored ShortVisit(Regexp* re, Ignored ignored) {
     // Should never be called: we use Walk(), not WalkExponential().
 #ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-    LOG(DFATAL) << "CaptureNamesWalker::ShortVisit called";
+    RE2_LOG(DFATAL) << "CaptureNamesWalker::ShortVisit called";
 #endif
     return ignored;
   }
 
  private:
-  std::map<int, std::string>* map_;
+  internal::UniquePtr<re2::Map<int, re2::String>> map_;
 
   CaptureNamesWalker(const CaptureNamesWalker&) = delete;
   CaptureNamesWalker& operator=(const CaptureNamesWalker&) = delete;
 };
 
-std::map<int, std::string>* Regexp::CaptureNames() {
+re2::Map<int, re2::String>* Regexp::CaptureNames() {
   CaptureNamesWalker w;
   w.Walk(this, 0);
   return w.TakeMap();
 }
 
 void ConvertRunesToBytes(bool latin1, Rune* runes, int nrunes,
-                         std::string* bytes) {
+                         re2::String* bytes) {
   if (latin1) {
     bytes->resize(nrunes);
     for (int i = 0; i < nrunes; i++)
@@ -675,7 +688,7 @@ void ConvertRunesToBytes(bool latin1, Rune* runes, int nrunes,
 // with a fixed string prefix.  If so, returns the prefix and
 // the regexp that remains after the prefix.  The prefix might
 // be ASCII case-insensitive.
-bool Regexp::RequiredPrefix(std::string* prefix, bool* foldcase,
+bool Regexp::RequiredPrefix(re2::String* prefix, bool* foldcase,
                             Regexp** suffix) {
   prefix->clear();
   *foldcase = false;
@@ -699,7 +712,7 @@ bool Regexp::RequiredPrefix(std::string* prefix, bool* foldcase,
   i++;
   if (i < nsub_) {
     for (int j = i; j < nsub_; j++)
-      sub()[j]->Incref();
+      (void)internal::RegexpRef::Retain(sub()[j]).release();
     *suffix = Concat(sub() + i, nsub_ - i, parse_flags());
   } else {
     *suffix = new Regexp(kRegexpEmptyMatch, parse_flags());
@@ -716,7 +729,7 @@ bool Regexp::RequiredPrefix(std::string* prefix, bool* foldcase,
 // Determines whether regexp matches must be unanchored
 // with a fixed string prefix.  If so, returns the prefix.
 // The prefix might be ASCII case-insensitive.
-bool Regexp::RequiredPrefixForAccel(std::string* prefix, bool* foldcase) {
+bool Regexp::RequiredPrefixForAccel(re2::String* prefix, bool* foldcase) {
   prefix->clear();
   *foldcase = false;
 
@@ -883,7 +896,7 @@ void CharClassBuilder::RemoveAbove(Rune r) {
 void CharClassBuilder::Negate() {
   // Build up negation and then copy in.
   // Could edit ranges in place, but C++ won't let me.
-  std::vector<RuneRange> v;
+  re2::Vector<RuneRange> v;
   v.reserve(ranges_.size() + 1);
 
   // In negation, first range begins at 0, unless
@@ -977,7 +990,7 @@ CharClass* CharClassBuilder::GetCharClass() {
   for (iterator it = begin(); it != end(); ++it)
     cc->ranges_[n++] = *it;
   cc->nranges_ = n;
-  DCHECK_LE(n, static_cast<int>(ranges_.size()));
+  RE2_DCHECK_LE(n, static_cast<int>(ranges_.size()));
   cc->nrunes_ = nrunes_;
   cc->folds_ascii_ = FoldsASCII();
   return cc;

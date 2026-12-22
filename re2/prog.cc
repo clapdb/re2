@@ -7,36 +7,37 @@
 
 #include "re2/prog.h"
 
+#include <stdint.h>
+#include <string.h>
+
+#include <algorithm>
+#include <utility>
+
+#include "re2/support.h"
+#include "re2/bitmap256.h"
+#include "re2/pod_array.h"
+#include "re2/sparse_array.h"
+#include "re2/sparse_set.h"
+
 #if defined(__AVX2__)
 #include <immintrin.h>
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
 #endif
-#include <stdint.h>
-#include <string.h>
-#include <algorithm>
-#include <memory>
-#include <utility>
-
-#include "util/util.h"
-#include "util/logging.h"
-#include "util/strutil.h"
-#include "re2/bitmap256.h"
-#include "re2/stringpiece.h"
 
 namespace re2 {
 
 // Constructors per Inst opcode
 
 void Prog::Inst::InitAlt(uint32_t out, uint32_t out1) {
-  DCHECK_EQ(out_opcode_, 0);
+  RE2_DCHECK_EQ(out_opcode_, uint32_t{0});
   set_out_opcode(out, kInstAlt);
   out1_ = out1;
 }
 
 void Prog::Inst::InitByteRange(int lo, int hi, int foldcase, uint32_t out) {
-  DCHECK_EQ(out_opcode_, 0);
+  RE2_DCHECK_EQ(out_opcode_, uint32_t{0});
   set_out_opcode(out, kInstByteRange);
   lo_ = lo & 0xFF;
   hi_ = hi & 0xFF;
@@ -44,64 +45,64 @@ void Prog::Inst::InitByteRange(int lo, int hi, int foldcase, uint32_t out) {
 }
 
 void Prog::Inst::InitCapture(int cap, uint32_t out) {
-  DCHECK_EQ(out_opcode_, 0);
+  RE2_DCHECK_EQ(out_opcode_, uint32_t{0});
   set_out_opcode(out, kInstCapture);
   cap_ = cap;
 }
 
 void Prog::Inst::InitEmptyWidth(EmptyOp empty, uint32_t out) {
-  DCHECK_EQ(out_opcode_, 0);
+  RE2_DCHECK_EQ(out_opcode_, uint32_t{0});
   set_out_opcode(out, kInstEmptyWidth);
   empty_ = empty;
 }
 
 void Prog::Inst::InitMatch(int32_t id) {
-  DCHECK_EQ(out_opcode_, 0);
+  RE2_DCHECK_EQ(out_opcode_, uint32_t{0});
   set_opcode(kInstMatch);
   match_id_ = id;
 }
 
 void Prog::Inst::InitNop(uint32_t out) {
-  DCHECK_EQ(out_opcode_, 0);
+  RE2_DCHECK_EQ(out_opcode_, uint32_t{0});
   set_opcode(kInstNop);
 }
 
 void Prog::Inst::InitFail() {
-  DCHECK_EQ(out_opcode_, 0);
+  RE2_DCHECK_EQ(out_opcode_, uint32_t{0});
   set_opcode(kInstFail);
 }
 
-std::string Prog::Inst::Dump() {
+re2::String Prog::Inst::Dump() {
   switch (opcode()) {
     default:
-      return StringPrintf("opcode %d", static_cast<int>(opcode()));
+      return re2::internal::StrFormat("opcode %d", static_cast<int>(opcode()));
 
     case kInstAlt:
-      return StringPrintf("alt -> %d | %d", out(), out1_);
+      return re2::internal::StrFormat("alt -> %d | %d", out(), out1_);
 
     case kInstAltMatch:
-      return StringPrintf("altmatch -> %d | %d", out(), out1_);
+      return re2::internal::StrFormat("altmatch -> %d | %d", out(), out1_);
 
     case kInstByteRange:
-      return StringPrintf("byte%s [%02x-%02x] %d -> %d",
-                          foldcase() ? "/i" : "",
-                          lo_, hi_, hint(), out());
+      return re2::internal::StrFormat("byte%s [%02x-%02x] %d -> %d",
+                             foldcase() ? "/i" : "",
+                             lo_, hi_, hint(), out());
 
     case kInstCapture:
-      return StringPrintf("capture %d -> %d", cap_, out());
+      return re2::internal::StrFormat("capture %d -> %d", cap_, out());
 
     case kInstEmptyWidth:
-      return StringPrintf("emptywidth %#x -> %d",
-                          static_cast<int>(empty_), out());
+      return re2::internal::StrFormat("emptywidth %#x -> %d",
+                             static_cast<int>(empty_), out());
 
     case kInstMatch:
-      return StringPrintf("match! %d", match_id());
+      return re2::internal::StrFormat("match! %d", match_id());
 
     case kInstNop:
-      return StringPrintf("nop -> %d", out());
+      return re2::internal::StrFormat("nop -> %d", out());
 
     case kInstFail:
-      return StringPrintf("fail");
+      return re2::internal::StrFormat("fail");
   }
 }
 
@@ -119,17 +120,10 @@ Prog::Prog()
     prefix_size_(0),
     list_count_(0),
     bit_state_text_max_size_(0),
-    dfa_mem_(0),
-    dfa_first_(NULL),
-    dfa_longest_(NULL) {
+    dfa_mem_(0) {
 }
 
-Prog::~Prog() {
-  DeleteDFA(dfa_longest_);
-  DeleteDFA(dfa_first_);
-  if (prefix_foldcase_)
-    delete[] prefix_dfa_;
-}
+Prog::~Prog() = default;
 
 typedef SparseSet Workq;
 
@@ -138,12 +132,12 @@ static inline void AddToQueue(Workq* q, int id) {
     q->insert(id);
 }
 
-static std::string ProgToString(Prog* prog, Workq* q) {
-  std::string s;
+static re2::String ProgToString(Prog* prog, Workq* q) {
+  re2::String s;
   for (Workq::iterator i = q->begin(); i != q->end(); ++i) {
     int id = *i;
     Prog::Inst* ip = prog->inst(id);
-    s += StringPrintf("%d. %s\n", id, ip->Dump().c_str());
+    s += re2::internal::StrFormat("%d. %s\n", id, ip->Dump());
     AddToQueue(q, ip->out());
     if (ip->opcode() == kInstAlt || ip->opcode() == kInstAltMatch)
       AddToQueue(q, ip->out1());
@@ -151,19 +145,19 @@ static std::string ProgToString(Prog* prog, Workq* q) {
   return s;
 }
 
-static std::string FlattenedProgToString(Prog* prog, int start) {
-  std::string s;
+static re2::String FlattenedProgToString(Prog* prog, int start) {
+  re2::String s;
   for (int id = start; id < prog->size(); id++) {
     Prog::Inst* ip = prog->inst(id);
     if (ip->last())
-      s += StringPrintf("%d. %s\n", id, ip->Dump().c_str());
+      s += re2::internal::StrFormat("%d. %s\n", id, ip->Dump());
     else
-      s += StringPrintf("%d+ %s\n", id, ip->Dump().c_str());
+      s += re2::internal::StrFormat("%d+ %s\n", id, ip->Dump());
   }
   return s;
 }
 
-std::string Prog::Dump() {
+re2::String Prog::Dump() {
   if (did_flatten_)
     return FlattenedProgToString(this, start_);
 
@@ -172,7 +166,7 @@ std::string Prog::Dump() {
   return ProgToString(this, &q);
 }
 
-std::string Prog::DumpUnanchored() {
+re2::String Prog::DumpUnanchored() {
   if (did_flatten_)
     return FlattenedProgToString(this, start_unanchored_);
 
@@ -181,15 +175,15 @@ std::string Prog::DumpUnanchored() {
   return ProgToString(this, &q);
 }
 
-std::string Prog::DumpByteMap() {
-  std::string map;
+re2::String Prog::DumpByteMap() {
+  re2::String map;
   for (int c = 0; c < 256; c++) {
     int b = bytemap_[c];
     int lo = c;
     while (c < 256-1 && bytemap_[c+1] == b)
       c++;
     int hi = c;
-    map += StringPrintf("[%02x-%02x] -> %d\n", lo, hi, b);
+    map += re2::internal::StrFormat("[%02x-%02x] -> %d\n", lo, hi, b);
   }
   return map;
 }
@@ -199,7 +193,7 @@ static bool IsMatch(Prog* prog, Prog::Inst* ip) {
   for (;;) {
     switch (ip->opcode()) {
       default:
-        LOG(DFATAL) << "Unexpected opcode in IsMatch: " << ip->opcode();
+        RE2_LOG(DFATAL) << "Unexpected opcode in IsMatch: " << ip->opcode();
         return false;
 
       case kInstAlt:
@@ -284,7 +278,7 @@ void Prog::Optimize() {
   }
 }
 
-uint32_t Prog::EmptyFlags(const StringPiece& text, const char* p) {
+uint32_t Prog::EmptyFlags(re2::StringView text, const char* p) {
   int flags = 0;
 
   // ^ and \A
@@ -355,19 +349,19 @@ class ByteMapBuilder {
   Bitmap256 splits_;
   int colors_[256];
   int nextcolor_;
-  std::vector<std::pair<int, int>> colormap_;
-  std::vector<std::pair<int, int>> ranges_;
+  re2::Vector<std::pair<int, int>> colormap_;
+  re2::Vector<std::pair<int, int>> ranges_;
 
   ByteMapBuilder(const ByteMapBuilder&) = delete;
   ByteMapBuilder& operator=(const ByteMapBuilder&) = delete;
 };
 
 void ByteMapBuilder::Mark(int lo, int hi) {
-  DCHECK_GE(lo, 0);
-  DCHECK_GE(hi, 0);
-  DCHECK_LE(lo, 255);
-  DCHECK_LE(hi, 255);
-  DCHECK_LE(lo, hi);
+  RE2_DCHECK_GE(lo, 0);
+  RE2_DCHECK_GE(hi, 0);
+  RE2_DCHECK_LE(lo, 255);
+  RE2_DCHECK_LE(hi, 255);
+  RE2_DCHECK_LE(lo, hi);
 
   // Ignore any [0-255] ranges. They cause us to recolor every range, which
   // has no effect on the eventual result and is therefore a waste of time.
@@ -378,7 +372,7 @@ void ByteMapBuilder::Mark(int lo, int hi) {
 }
 
 void ByteMapBuilder::Merge() {
-  for (std::vector<std::pair<int, int>>::const_iterator it = ranges_.begin();
+  for (re2::Vector<std::pair<int, int>>::const_iterator it = ranges_.begin();
        it != ranges_.end();
        ++it) {
     int lo = it->first-1;
@@ -430,7 +424,7 @@ int ByteMapBuilder::Recolor(int oldcolor) {
   // colors and there will typically be far fewer than that.
   // Also, we need to consider keys *and* values in order to
   // avoid recoloring a given range more than once per batch.
-  std::vector<std::pair<int, int>>::const_iterator it =
+  re2::Vector<std::pair<int, int>>::const_iterator it =
       std::find_if(colormap_.begin(), colormap_.end(),
                    [=](const std::pair<int, int>& kv) -> bool {
                      return kv.first == oldcolor || kv.second == oldcolor;
@@ -512,7 +506,7 @@ void Prog::ComputeByteMap() {
   builder.Build(bytemap_, &bytemap_range_);
 
   if ((0)) {  // For debugging, use trivial bytemap.
-    LOG(ERROR) << "Using trivial bytemap.";
+    RE2_LOG(ERROR) << "Using trivial bytemap.";
     for (int i = 0; i < 256; i++)
       bytemap_[i] = static_cast<uint8_t>(i);
     bytemap_range_ = 256;
@@ -562,19 +556,19 @@ void Prog::Flatten() {
   // Scratch structures. It's important that these are reused by functions
   // that we call in loops because they would thrash the heap otherwise.
   SparseSet reachable(size());
-  std::vector<int> stk;
+  re2::Vector<int> stk;
   stk.reserve(size());
 
   // First pass: Marks "successor roots" and predecessors.
   // Builds the mapping from inst-ids to root-ids.
   SparseArray<int> rootmap(size());
   SparseArray<int> predmap(size());
-  std::vector<std::vector<int>> predvec;
+  re2::Vector<re2::Vector<int>> predvec;
   MarkSuccessors(&rootmap, &predmap, &predvec, &reachable, &stk);
 
   // Second pass: Marks "dominator roots".
   SparseArray<int> sorted(rootmap);
-  std::sort(sorted.begin(), sorted.end(), sorted.less);
+  re2::internal::Sort(sorted.begin(), sorted.end(), sorted.less);
   for (SparseArray<int>::const_iterator i = sorted.end() - 1;
        i != sorted.begin();
        --i) {
@@ -584,8 +578,8 @@ void Prog::Flatten() {
 
   // Third pass: Emits "lists". Remaps outs to root-ids.
   // Builds the mapping from root-ids to flat-ids.
-  std::vector<int> flatmap(rootmap.size());
-  std::vector<Inst> flat;
+  re2::Vector<int> flatmap(rootmap.size());
+  re2::Vector<Inst> flat;
   flat.reserve(size());
   for (SparseArray<int>::const_iterator i = rootmap.begin();
        i != rootmap.end();
@@ -621,7 +615,7 @@ void Prog::Flatten() {
 
   // Remap start_unanchored and start.
   if (start_unanchored() == 0) {
-    DCHECK_EQ(start(), 0);
+    RE2_DCHECK_EQ(start(), 0);
   } else if (start_unanchored() == start()) {
     set_start_unanchored(flatmap[1]);
     set_start(flatmap[1]);
@@ -653,8 +647,8 @@ void Prog::Flatten() {
 
 void Prog::MarkSuccessors(SparseArray<int>* rootmap,
                           SparseArray<int>* predmap,
-                          std::vector<std::vector<int>>* predvec,
-                          SparseSet* reachable, std::vector<int>* stk) {
+                          re2::Vector<re2::Vector<int>>* predvec,
+                          SparseSet* reachable, re2::Vector<int>* stk) {
   // Mark the kInstFail instruction.
   rootmap->set_new(0, rootmap->size());
 
@@ -678,7 +672,7 @@ void Prog::MarkSuccessors(SparseArray<int>* rootmap,
     Inst* ip = inst(id);
     switch (ip->opcode()) {
       default:
-        LOG(DFATAL) << "unhandled opcode: " << ip->opcode();
+        RE2_LOG(DFATAL) << "unhandled opcode: " << ip->opcode();
         break;
 
       case kInstAltMatch:
@@ -717,8 +711,8 @@ void Prog::MarkSuccessors(SparseArray<int>* rootmap,
 
 void Prog::MarkDominator(int root, SparseArray<int>* rootmap,
                          SparseArray<int>* predmap,
-                         std::vector<std::vector<int>>* predvec,
-                         SparseSet* reachable, std::vector<int>* stk) {
+                         re2::Vector<re2::Vector<int>>* predvec,
+                         SparseSet* reachable, re2::Vector<int>* stk) {
   reachable->clear();
   stk->clear();
   stk->push_back(root);
@@ -738,7 +732,7 @@ void Prog::MarkDominator(int root, SparseArray<int>* rootmap,
     Inst* ip = inst(id);
     switch (ip->opcode()) {
       default:
-        LOG(DFATAL) << "unhandled opcode: " << ip->opcode();
+        RE2_LOG(DFATAL) << "unhandled opcode: " << ip->opcode();
         break;
 
       case kInstAltMatch:
@@ -780,8 +774,8 @@ void Prog::MarkDominator(int root, SparseArray<int>* rootmap,
 }
 
 void Prog::EmitList(int root, SparseArray<int>* rootmap,
-                    std::vector<Inst>* flat,
-                    SparseSet* reachable, std::vector<int>* stk) {
+                    re2::Vector<Inst>* flat,
+                    SparseSet* reachable, re2::Vector<int>* stk) {
   reachable->clear();
   stk->clear();
   stk->push_back(root);
@@ -805,7 +799,7 @@ void Prog::EmitList(int root, SparseArray<int>* rootmap,
     Inst* ip = inst(id);
     switch (ip->opcode()) {
       default:
-        LOG(DFATAL) << "unhandled opcode: " << ip->opcode();
+        RE2_LOG(DFATAL) << "unhandled opcode: " << ip->opcode();
         break;
 
       case kInstAltMatch:
@@ -813,7 +807,7 @@ void Prog::EmitList(int root, SparseArray<int>* rootmap,
         flat->back().set_opcode(kInstAltMatch);
         flat->back().set_out(static_cast<int>(flat->size()));
         flat->back().out1_ = static_cast<uint32_t>(flat->size())+1;
-        FALLTHROUGH_INTENDED;
+        [[fallthrough]];
 
       case kInstAlt:
         stk->push_back(ip->out1());
@@ -849,7 +843,7 @@ void Prog::EmitList(int root, SparseArray<int>* rootmap,
 // colors are instructions and recoloring ranges precisely identifies conflicts
 // between instructions. Iterating backwards over [begin, end) is guaranteed to
 // identify the nearest conflict (if any) with only linear complexity.
-void Prog::ComputeHints(std::vector<Inst>* flat, int begin, int end) {
+void Prog::ComputeHints(re2::Vector<Inst>* flat, int begin, int end) {
   Bitmap256 splits;
   int colors[256];
 
@@ -930,9 +924,9 @@ void Prog::ComputeHints(std::vector<Inst>* flat, int begin, int end) {
 // loop and thus avoids the spilling that can occur when building with Clang.
 static const size_t kShiftDFAFinal = 9;
 
-// This function takes the prefix as std::string (i.e. not const std::string&
+// This function takes the prefix as re2::String (i.e. not const re2::String&
 // as normal) because it's going to clobber it, so a temporary is convenient.
-static uint64_t* BuildShiftDFA(std::string prefix) {
+static internal::ArrayOwner<uint64_t> BuildShiftDFA(re2::String prefix) {
   // This constant is for convenience now and also for correctness later when
   // we clobber the prefix, but still need to know how long it was initially.
   const size_t size = prefix.size();
@@ -972,7 +966,7 @@ static uint64_t* BuildShiftDFA(std::string prefix) {
 
   // Sort and unique the bytes of the prefix to avoid repeating work while we
   // record transitions. This clobbers the prefix, but it's no longer needed.
-  std::sort(prefix.begin(), prefix.end());
+  re2::internal::Sort(prefix.begin(), prefix.end());
   prefix.erase(std::unique(prefix.begin(), prefix.end()), prefix.end());
 
   // Construct the DFA.
@@ -980,7 +974,8 @@ static uint64_t* BuildShiftDFA(std::string prefix) {
   // array of uint6_t; each array value will be multiplied by six in order to
   // avoid having to do so later in the hot loop as well as masking/shifting.
   // Credits for this technique: "Shift-based DFAs" on GitHub by Per Vognsen.
-  uint64_t* dfa = new uint64_t[256]{};
+  internal::ArrayOwner<uint64_t> table(new uint64_t[256]{});
+  uint64_t* dfa = table.get();
   // Record a transition from each state for each of the bytes of the prefix.
   // Note that all other input bytes go back to the initial state by default.
   for (size_t dcurr = 0; dcurr < size; ++dcurr) {
@@ -1008,10 +1003,10 @@ static uint64_t* BuildShiftDFA(std::string prefix) {
   for (int b = 0; b < 256; ++b)
     dfa[b] |= static_cast<uint64_t>(kShiftDFAFinal * 6) << (kShiftDFAFinal * 6);
 
-  return dfa;
+  return table;
 }
 
-void Prog::ConfigurePrefixAccel(const std::string& prefix,
+void Prog::ConfigurePrefixAccel(const re2::String& prefix,
                                 bool prefix_foldcase) {
   prefix_foldcase_ = prefix_foldcase;
   prefix_size_ = prefix.size();
@@ -1034,6 +1029,7 @@ const void* Prog::PrefixAccel_ShiftDFA(const void* data, size_t size) {
   if (size < prefix_size_)
     return NULL;
 
+  const uint64_t* table = prefix_dfa_.get();
   uint64_t curr = 0;
 
   // At the time of writing, rough benchmarks on a Broadwell machine showed
@@ -1051,14 +1047,14 @@ const void* Prog::PrefixAccel_ShiftDFA(const void* data, size_t size) {
       uint8_t b6 = p[6];
       uint8_t b7 = p[7];
 
-      uint64_t next0 = prefix_dfa_[b0];
-      uint64_t next1 = prefix_dfa_[b1];
-      uint64_t next2 = prefix_dfa_[b2];
-      uint64_t next3 = prefix_dfa_[b3];
-      uint64_t next4 = prefix_dfa_[b4];
-      uint64_t next5 = prefix_dfa_[b5];
-      uint64_t next6 = prefix_dfa_[b6];
-      uint64_t next7 = prefix_dfa_[b7];
+      uint64_t next0 = table[b0];
+      uint64_t next1 = table[b1];
+      uint64_t next2 = table[b2];
+      uint64_t next3 = table[b3];
+      uint64_t next4 = table[b4];
+      uint64_t next5 = table[b5];
+      uint64_t next6 = table[b6];
+      uint64_t next7 = table[b7];
 
       uint64_t curr0 = next0 >> (curr  & 63);
       uint64_t curr1 = next1 >> (curr0 & 63);
@@ -1095,7 +1091,7 @@ const void* Prog::PrefixAccel_ShiftDFA(const void* data, size_t size) {
   const uint8_t* endp = p + size;
   while (p != endp) {
     uint8_t b = *p++;
-    uint64_t next = prefix_dfa_[b];
+    uint64_t next = table[b];
     curr = next >> (curr & 63);
     if ((curr & 63) == kShiftDFAFinal * 6)
       return p-prefix_size_;
@@ -1106,7 +1102,7 @@ const void* Prog::PrefixAccel_ShiftDFA(const void* data, size_t size) {
 #if defined(__AVX2__)
 // Finds the least significant non-zero bit in n.
 static int FindLSBSet(uint32_t n) {
-  DCHECK_NE(n, 0);
+  RE2_DCHECK_NE(n, uint32_t{0});
 #if defined(__GNUC__)
   return __builtin_ctz(n);
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -1128,7 +1124,7 @@ static int FindLSBSet(uint32_t n) {
 #endif
 
 const void* Prog::PrefixAccel_FrontAndBack(const void* data, size_t size) {
-  DCHECK_GE(prefix_size_, 2);
+  RE2_DCHECK_GE(prefix_size_, size_t{2});
   if (size < prefix_size_)
     return NULL;
   // Don't bother searching the last prefix_size_-1 bytes for prefix_front_.
@@ -1165,7 +1161,7 @@ const void* Prog::PrefixAccel_FrontAndBack(const void* data, size_t size) {
 
   const char* p0 = reinterpret_cast<const char*>(data);
   for (const char* p = p0;; p++) {
-    DCHECK_GE(size, static_cast<size_t>(p-p0));
+    RE2_DCHECK_GE(size, static_cast<size_t>(p-p0));
     p = reinterpret_cast<const char*>(memchr(p, prefix_front_, size - (p-p0)));
     if (p == NULL || p[prefix_size_-1] == prefix_back_)
       return p;

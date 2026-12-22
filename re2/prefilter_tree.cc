@@ -5,19 +5,13 @@
 #include "re2/prefilter_tree.h"
 
 #include <stddef.h>
+
 #include <algorithm>
 #include <cmath>
-#include <map>
-#include <memory>
-#include <string>
 #include <utility>
-#include <vector>
 
-#include "util/util.h"
-#include "util/logging.h"
-#include "util/strutil.h"
+#include "re2/support.h"
 #include "re2/prefilter.h"
-#include "re2/re2.h"
 
 namespace re2 {
 
@@ -33,64 +27,43 @@ PrefilterTree::PrefilterTree(int min_atom_len)
       min_atom_len_(min_atom_len) {
 }
 
-PrefilterTree::~PrefilterTree() {
-  for (size_t i = 0; i < prefilter_vec_.size(); i++)
-    delete prefilter_vec_[i];
-}
+PrefilterTree::~PrefilterTree() = default;
 
-void PrefilterTree::Add(Prefilter* prefilter) {
+void PrefilterTree::Add(Prefilter::Owner root) {
   if (compiled_) {
-    LOG(DFATAL) << "Add called after Compile.";
+    RE2_LOG(DFATAL) << "Add called after Compile.";
     return;
   }
-  if (prefilter != NULL && !KeepNode(prefilter)) {
-    delete prefilter;
-    prefilter = NULL;
-  }
-
-  prefilter_vec_.push_back(prefilter);
+  if (root && !KeepNode(root.get())) root.reset();
+  prefilter_vec_.push_back(std::move(root));
 }
 
-void PrefilterTree::Compile(std::vector<std::string>* atom_vec) {
+void PrefilterTree::Compile(re2::Vector<re2::String>* atom_vec) {
   if (compiled_) {
-    LOG(DFATAL) << "Compile called already.";
+    RE2_LOG(DFATAL) << "Compile called already.";
     return;
   }
 
   // Some legacy users of PrefilterTree call Compile() before
   // adding any regexps and expect Compile() to have no effect.
-  if (prefilter_vec_.empty())
+  if (prefilter_vec_.empty()) {
     return;
+  }
 
   compiled_ = true;
 
-  NodeMap nodes;
+  NodeSet nodes;
   AssignUniqueIds(&nodes, atom_vec);
   if (ExtraDebug)
     PrintDebugInfo(&nodes);
 }
 
-Prefilter* PrefilterTree::CanonicalNode(NodeMap* nodes, Prefilter* node) {
-  std::string node_string = NodeString(node);
-  NodeMap::iterator iter = nodes->find(node_string);
-  if (iter == nodes->end())
-    return NULL;
-  return (*iter).second;
-}
-
-std::string PrefilterTree::NodeString(Prefilter* node) const {
-  // Adding the operation disambiguates AND/OR/atom nodes.
-  std::string s = StringPrintf("%d", node->op()) + ":";
-  if (node->op() == Prefilter::ATOM) {
-    s += node->atom();
-  } else {
-    for (size_t i = 0; i < node->subs()->size(); i++) {
-      if (i > 0)
-        s += ',';
-      s += StringPrintf("%d", (*node->subs())[i]->unique_id());
-    }
+Prefilter* PrefilterTree::CanonicalNode(NodeSet* nodes, Prefilter* node) {
+  NodeSet::const_iterator iter = nodes->find(node);
+  if (iter != nodes->end()) {
+    return *iter;
   }
-  return s;
+  return NULL;
 }
 
 bool PrefilterTree::KeepNode(Prefilter* node) const {
@@ -99,7 +72,7 @@ bool PrefilterTree::KeepNode(Prefilter* node) const {
 
   switch (node->op()) {
     default:
-      LOG(DFATAL) << "Unexpected op in KeepNode: " << node->op();
+      RE2_LOG(DFATAL) << "Unexpected op in KeepNode: " << node->op();
       return false;
 
     case Prefilter::ALL:
@@ -110,13 +83,13 @@ bool PrefilterTree::KeepNode(Prefilter* node) const {
       return node->atom().size() >= static_cast<size_t>(min_atom_len_);
 
     case Prefilter::AND: {
-      int j = 0;
-      std::vector<Prefilter*>* subs = node->subs();
+      size_t j = 0;
+      auto* subs = node->subs();
       for (size_t i = 0; i < subs->size(); i++)
-        if (KeepNode((*subs)[i]))
-          (*subs)[j++] = (*subs)[i];
-        else
-          delete (*subs)[i];
+        if (KeepNode((*subs)[i].get())) {
+          if (j != i) (*subs)[j] = std::move((*subs)[i]);
+          ++j;
+        }
 
       subs->resize(j);
       return j > 0;
@@ -124,23 +97,23 @@ bool PrefilterTree::KeepNode(Prefilter* node) const {
 
     case Prefilter::OR:
       for (size_t i = 0; i < node->subs()->size(); i++)
-        if (!KeepNode((*node->subs())[i]))
+        if (!KeepNode((*node->subs())[i].get()))
           return false;
       return true;
   }
 }
 
-void PrefilterTree::AssignUniqueIds(NodeMap* nodes,
-                                    std::vector<std::string>* atom_vec) {
+void PrefilterTree::AssignUniqueIds(NodeSet* nodes,
+                                    re2::Vector<re2::String>* atom_vec) {
   atom_vec->clear();
 
   // Build vector of all filter nodes, sorted topologically
   // from top to bottom in v.
-  std::vector<Prefilter*> v;
+  re2::Vector<Prefilter*> v;
 
   // Add the top level nodes of each regexp prefilter.
   for (size_t i = 0; i < prefilter_vec_.size(); i++) {
-    Prefilter* f = prefilter_vec_[i];
+    Prefilter* f = prefilter_vec_[i].get();
     if (f == NULL)
       unfiltered_.push_back(static_cast<int>(i));
 
@@ -155,9 +128,9 @@ void PrefilterTree::AssignUniqueIds(NodeMap* nodes,
     if (f == NULL)
       continue;
     if (f->op() == Prefilter::AND || f->op() == Prefilter::OR) {
-      const std::vector<Prefilter*>& subs = *f->subs();
+      const auto& subs = *f->subs();
       for (size_t j = 0; j < subs.size(); j++)
-        v.push_back(subs[j]);
+        v.push_back(subs[j].get());
     }
   }
 
@@ -170,9 +143,9 @@ void PrefilterTree::AssignUniqueIds(NodeMap* nodes,
     node->set_unique_id(-1);
     Prefilter* canonical = CanonicalNode(nodes, node);
     if (canonical == NULL) {
-      // Any further nodes that have the same node string
+      // Any further nodes that have the same atom/subs
       // will find this node as the canonical node.
-      nodes->emplace(NodeString(node), node);
+      nodes->emplace(node);
       if (node->op() == Prefilter::ATOM) {
         atom_vec->push_back(node->atom());
         atom_index_to_id_.push_back(unique_id);
@@ -194,7 +167,7 @@ void PrefilterTree::AssignUniqueIds(NodeMap* nodes,
     int id = prefilter->unique_id();
     switch (prefilter->op()) {
       default:
-        LOG(DFATAL) << "Unexpected op: " << prefilter->op();
+        RE2_LOG(DFATAL) << "Unexpected op: " << prefilter->op();
         return;
 
       case Prefilter::ATOM:
@@ -210,7 +183,7 @@ void PrefilterTree::AssignUniqueIds(NodeMap* nodes,
         int up_count = 0;
         for (size_t j = 0; j < prefilter->subs()->size(); j++) {
           int child_id = (*prefilter->subs())[j]->unique_id();
-          std::vector<int>& parents = entries_[child_id].parents;
+          re2::Vector<int>& parents = entries_[child_id].parents;
           if (parents.empty() || parents.back() != id) {
             parents.push_back(id);
             up_count++;
@@ -225,10 +198,10 @@ void PrefilterTree::AssignUniqueIds(NodeMap* nodes,
 
   // For top level nodes, populate regexp id.
   for (size_t i = 0; i < prefilter_vec_.size(); i++) {
-    if (prefilter_vec_[i] == NULL)
+    if (!prefilter_vec_[i])
       continue;
-    int id = CanonicalNode(nodes, prefilter_vec_[i])->unique_id();
-    DCHECK_LE(0, id);
+    int id = CanonicalNode(nodes, prefilter_vec_[i].get())->unique_id();
+    RE2_DCHECK_LE(0, id);
     Entry* entry = &entries_[id];
     entry->regexps.push_back(static_cast<int>(i));
   }
@@ -238,7 +211,7 @@ void PrefilterTree::AssignUniqueIds(NodeMap* nodes,
   // We use logarithms below to avoid the likelihood of underflow.
   double log_num_regexps = std::log(prefilter_vec_.size() - unfiltered_.size());
   // Hoisted this above the loop so that we don't thrash the heap.
-  std::vector<std::pair<size_t, int>> entries_by_num_edges;
+  re2::Vector<std::pair<size_t, int>> entries_by_num_edges;
   for (int i = static_cast<int>(v.size()) - 1; i >= 0; i--) {
     Prefilter* prefilter = v[i];
     // Pruning applies only to AND nodes because it "just" reduces
@@ -253,7 +226,7 @@ void PrefilterTree::AssignUniqueIds(NodeMap* nodes,
     entries_by_num_edges.clear();
     for (size_t j = 0; j < prefilter->subs()->size(); j++) {
       int child_id = (*prefilter->subs())[j]->unique_id();
-      const std::vector<int>& parents = entries_[child_id].parents;
+      const re2::Vector<int>& parents = entries_[child_id].parents;
       entries_by_num_edges.emplace_back(parents.size(), child_id);
     }
     std::stable_sort(entries_by_num_edges.begin(), entries_by_num_edges.end());
@@ -265,7 +238,7 @@ void PrefilterTree::AssignUniqueIds(NodeMap* nodes,
     double log_num_triggered = log_num_regexps;
     for (const auto& pair : entries_by_num_edges) {
       int child_id = pair.second;
-      std::vector<int>& parents = entries_[child_id].parents;
+      re2::Vector<int>& parents = entries_[child_id].parents;
       if (log_num_triggered > 0.) {
         log_num_triggered += std::log(parents.size());
         log_num_triggered -= log_num_regexps;
@@ -282,42 +255,43 @@ void PrefilterTree::AssignUniqueIds(NodeMap* nodes,
 
 // Functions for triggering during search.
 void PrefilterTree::RegexpsGivenStrings(
-    const std::vector<int>& matched_atoms,
-    std::vector<int>* regexps) const {
+    const re2::Vector<int>& matched_atoms,
+    re2::Vector<int>* regexps) const {
   regexps->clear();
   if (!compiled_) {
     // Some legacy users of PrefilterTree call Compile() before
     // adding any regexps and expect Compile() to have no effect.
     // This kludge is a counterpart to that kludge.
-    if (prefilter_vec_.empty())
+    if (prefilter_vec_.empty()) {
       return;
+    }
 
-    LOG(ERROR) << "RegexpsGivenStrings called before Compile.";
+    RE2_LOG(ERROR) << "RegexpsGivenStrings called before Compile.";
     for (size_t i = 0; i < prefilter_vec_.size(); i++)
       regexps->push_back(static_cast<int>(i));
   } else {
     IntMap regexps_map(static_cast<int>(prefilter_vec_.size()));
-    std::vector<int> matched_atom_ids;
+    re2::Vector<int> matched_atom_ids;
     for (size_t j = 0; j < matched_atoms.size(); j++)
       matched_atom_ids.push_back(atom_index_to_id_[matched_atoms[j]]);
     PropagateMatch(matched_atom_ids, &regexps_map);
-    for (IntMap::iterator it = regexps_map.begin();
+    for (IntMap::const_iterator it = regexps_map.begin();
          it != regexps_map.end();
          ++it)
       regexps->push_back(it->index());
 
-    regexps->insert(regexps->end(), unfiltered_.begin(), unfiltered_.end());
+    for (int id : unfiltered_) regexps->push_back(id);
   }
-  std::sort(regexps->begin(), regexps->end());
+  re2::internal::Sort(regexps->begin(), regexps->end());
 }
 
-void PrefilterTree::PropagateMatch(const std::vector<int>& atom_ids,
+void PrefilterTree::PropagateMatch(const re2::Vector<int>& atom_ids,
                                    IntMap* regexps) const {
   IntMap count(static_cast<int>(entries_.size()));
   IntMap work(static_cast<int>(entries_.size()));
   for (size_t i = 0; i < atom_ids.size(); i++)
     work.set(atom_ids[i], 1);
-  for (IntMap::iterator it = work.begin(); it != work.end(); ++it) {
+  for (IntMap::const_iterator it = work.begin(); it != work.end(); ++it) {
     const Entry& entry = entries_[it->index()];
     // Record regexps triggered.
     for (size_t i = 0; i < entry.regexps.size(); i++)
@@ -346,32 +320,31 @@ void PrefilterTree::PropagateMatch(const std::vector<int>& atom_ids,
 
 // Debugging help.
 void PrefilterTree::PrintPrefilter(int regexpid) {
-  LOG(ERROR) << DebugNodeString(prefilter_vec_[regexpid]);
+  RE2_LOG(ERROR) << DebugNodeString(prefilter_vec_[regexpid].get());
 }
 
-void PrefilterTree::PrintDebugInfo(NodeMap* nodes) {
-  LOG(ERROR) << "#Unique Atoms: " << atom_index_to_id_.size();
-  LOG(ERROR) << "#Unique Nodes: " << entries_.size();
+void PrefilterTree::PrintDebugInfo(NodeSet* nodes) {
+  RE2_LOG(ERROR) << "#Unique Atoms: " << atom_index_to_id_.size();
+  RE2_LOG(ERROR) << "#Unique Nodes: " << entries_.size();
 
   for (size_t i = 0; i < entries_.size(); i++) {
-    const std::vector<int>& parents = entries_[i].parents;
-    const std::vector<int>& regexps = entries_[i].regexps;
-    LOG(ERROR) << "EntryId: " << i
-               << " N: " << parents.size() << " R: " << regexps.size();
+    const re2::Vector<int>& parents = entries_[i].parents;
+    const re2::Vector<int>& regexps = entries_[i].regexps;
+    RE2_LOG(ERROR) << "EntryId: " << i
+                    << " N: " << parents.size() << " R: " << regexps.size();
     for (int parent : parents)
-      LOG(ERROR) << parent;
+      RE2_LOG(ERROR) << parent;
   }
-  LOG(ERROR) << "Map:";
-  for (NodeMap::const_iterator iter = nodes->begin();
+  RE2_LOG(ERROR) << "Set:";
+  for (NodeSet::const_iterator iter = nodes->begin();
        iter != nodes->end(); ++iter)
-    LOG(ERROR) << "NodeId: " << (*iter).second->unique_id()
-               << " Str: " << (*iter).first;
+    RE2_LOG(ERROR) << "NodeId: " << (*iter)->unique_id();
 }
 
-std::string PrefilterTree::DebugNodeString(Prefilter* node) const {
-  std::string node_string = "";
+re2::String PrefilterTree::DebugNodeString(Prefilter* node) const {
+  re2::String node_string = "";
   if (node->op() == Prefilter::ATOM) {
-    DCHECK(!node->atom().empty());
+    RE2_DCHECK(!node->atom().empty());
     node_string += node->atom();
   } else {
     // Adding the operation disambiguates AND and OR nodes.
@@ -380,9 +353,9 @@ std::string PrefilterTree::DebugNodeString(Prefilter* node) const {
     for (size_t i = 0; i < node->subs()->size(); i++) {
       if (i > 0)
         node_string += ',';
-      node_string += StringPrintf("%d", (*node->subs())[i]->unique_id());
+      node_string += re2::internal::StrFormat("%d", (*node->subs())[i]->unique_id());
       node_string += ":";
-      node_string += DebugNodeString((*node->subs())[i]);
+      node_string += DebugNodeString((*node->subs())[i].get());
     }
     node_string += ")";
   }
