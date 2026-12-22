@@ -131,6 +131,7 @@ set(RE2_SOURCES
     )
 
 set(RE2_HEADERS
+    re2/dfa.h
     re2/filtered_re2.h
     re2/re2.h
     re2/safecpp_re2.h
